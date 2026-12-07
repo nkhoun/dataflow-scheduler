@@ -32,18 +32,23 @@ module {
       // folded away and remains in the output as an SSA use.
       %tile_id = dataflow.get_unit {core = 0 : i32, name = "C0-MNILU", type = "MNILU"} : index
       %dyn = arith.muli %c64, %tile_id : index
-      dataflow.program_unit iter_arg : %arg0 -> (%0, %1) : {
-        %10 = ktdp.construct_memory_view %c64000, sizes: [12, 1, 64, 64], strides: [4096, 4096, 64, 1] {coordinate_set = #set, memory_space = #ktdp.memory_space<global>} : memref<12x1x64x64xf16>
-        %msc = memref.memory_space_cast %10 : memref<12x1x64x64xf16> to memref<12x1x64x64xf16, "DDR">
-        %rc = memref.reinterpret_cast %msc to offset: [%dyn], sizes: [12, 1, 64, 64], strides: [4096, 4096, 64, 1] : memref<12x1x64x64xf16, "DDR"> to memref<12x1x64x64xf16, strided<[4096, 4096, 64, 1], offset: ?>, "DDR">
-        %cast = memref.cast %rc : memref<12x1x64x64xf16, strided<[4096, 4096, 64, 1], offset: ?>, "DDR"> to memref<12x1x64x64xf16, strided<[4096, 4096, 64, 1], offset: ?>, "DDR">
+      %10 = ktdp.construct_memory_view %c64000, sizes: [12, 1, 64, 64], strides: [4096, 4096, 64, 1] {coordinate_set = #set, memory_space = #ktdp.memory_space<global>} : memref<12x1x64x64xf16>
+      %msc = memref.memory_space_cast %10 : memref<12x1x64x64xf16> to memref<12x1x64x64xf16, "DDR">
+      %rc = memref.reinterpret_cast %msc to offset: [%dyn], sizes: [12, 1, 64, 64], strides: [4096, 4096, 64, 1] : memref<12x1x64x64xf16, "DDR"> to memref<12x1x64x64xf16, strided<[4096, 4096, 64, 1], offset: ?>, "DDR">
+      %cast = memref.cast %rc : memref<12x1x64x64xf16, strided<[4096, 4096, 64, 1], offset: ?>, "DDR"> to memref<12x1x64x64xf16, strided<[4096, 4096, 64, 1], offset: ?>, "DDR">
+      %tile = ktdp.get_compute_tile_id : index
+      %m_li = uniform.def_immutable_mapping([%c0 -> %0], [%c1 -> %1]) : index
+      %li = uniform.query_map(map:%m_li, key:%tile) : index
+      ktdf_lowering.execute_on %li {
         %l1 = builtin.unrealized_conversion_cast %c128 : index to memref<12x1x64x64xf16, "L1">
-        scf.for %arg1 = %c0 to %c12 step %c1 {
-          scf.for %arg2 = %c0 to %c64 step %c1 {
-            ktdf.data_transfer from %cast[%arg1, %c0, %arg2, %c0] size [1, 1, 1, 64] to %l1[%c0, %c0, %c0, %c0] size [1, 1, 1, 64] {dataflow_scheduler.access_granularity = 64 : i64} : memref<12x1x64x64xf16, strided<[4096, 4096, 64, 1], offset: ?>, "DDR">, memref<12x1x64x64xf16, "L1">
+        ktdf_lowering.execute_on %li {
+          scf.for %arg1 = %c0 to %c12 step %c1 {
+            scf.for %arg2 = %c0 to %c64 step %c1 {
+              ktdf.data_transfer from %cast[%arg1, %c0, %arg2, %c0] size [1, 1, 1, 64] to %l1[%c0, %c0, %c0, %c0] size [1, 1, 1, 64] {dataflow_scheduler.access_granularity = 64 : i64} : memref<12x1x64x64xf16, strided<[4096, 4096, 64, 1], offset: ?>, "DDR">, memref<12x1x64x64xf16, "L1">
+            } {loop_type = #ktdf.loop_type<parallel_loop>}
           } {loop_type = #ktdf.loop_type<parallel_loop>}
-        } {loop_type = #ktdf.loop_type<parallel_loop>}
-        memref.dealloc %l1 : memref<12x1x64x64xf16, "L1">
+          memref.dealloc %l1 : memref<12x1x64x64xf16, "L1">
+        }
       }
       return
     }
@@ -79,18 +84,23 @@ module {
       %c64 = arith.constant 64 : index
       %c64000 = arith.constant 64000 : index
       %c128 = arith.constant 128 : index
-      dataflow.program_unit iter_arg : %arg0 -> (%0, %1) : {
-        %10 = ktdp.construct_memory_view %c64000, sizes: [12, 1, 64, 64], strides: [4096, 4096, 64, 1] {coordinate_set = #set, memory_space = #ktdp.memory_space<global>} : memref<12x1x64x64xf16>
-        %msc = memref.memory_space_cast %10 : memref<12x1x64x64xf16> to memref<12x1x64x64xf16, "DDR">
-        %rc = memref.reinterpret_cast %msc to offset: [128], sizes: [12, 1, 64, 64], strides: [4096, 4096, 64, 1] : memref<12x1x64x64xf16, "DDR"> to memref<12x1x64x64xf16, strided<[4096, 4096, 64, 1], offset: 128>, "DDR">
-        %cast = memref.cast %rc : memref<12x1x64x64xf16, strided<[4096, 4096, 64, 1], offset: 128>, "DDR"> to memref<12x1x64x64xf16, strided<[4096, 4096, 64, 1], offset: ?>, "DDR">
+      %10 = ktdp.construct_memory_view %c64000, sizes: [12, 1, 64, 64], strides: [4096, 4096, 64, 1] {coordinate_set = #set, memory_space = #ktdp.memory_space<global>} : memref<12x1x64x64xf16>
+      %msc = memref.memory_space_cast %10 : memref<12x1x64x64xf16> to memref<12x1x64x64xf16, "DDR">
+      %rc = memref.reinterpret_cast %msc to offset: [128], sizes: [12, 1, 64, 64], strides: [4096, 4096, 64, 1] : memref<12x1x64x64xf16, "DDR"> to memref<12x1x64x64xf16, strided<[4096, 4096, 64, 1], offset: 128>, "DDR">
+      %cast = memref.cast %rc : memref<12x1x64x64xf16, strided<[4096, 4096, 64, 1], offset: 128>, "DDR"> to memref<12x1x64x64xf16, strided<[4096, 4096, 64, 1], offset: ?>, "DDR">
+      %tile = ktdp.get_compute_tile_id : index
+      %m_li = uniform.def_immutable_mapping([%c0 -> %0], [%c1 -> %1]) : index
+      %li = uniform.query_map(map:%m_li, key:%tile) : index
+      ktdf_lowering.execute_on %li {
         %l1 = builtin.unrealized_conversion_cast %c128 : index to memref<12x1x64x64xf16, "L1">
-        scf.for %arg1 = %c0 to %c12 step %c1 {
-          scf.for %arg2 = %c0 to %c64 step %c1 {
-            ktdf.data_transfer from %cast[%arg1, %c0, %arg2, %c0] size [1, 1, 1, 64] to %l1[%c0, %c0, %c0, %c0] size [1, 1, 1, 64] {dataflow_scheduler.access_granularity = 64 : i64} : memref<12x1x64x64xf16, strided<[4096, 4096, 64, 1], offset: ?>, "DDR">, memref<12x1x64x64xf16, "L1">
+        ktdf_lowering.execute_on %li {
+          scf.for %arg1 = %c0 to %c12 step %c1 {
+            scf.for %arg2 = %c0 to %c64 step %c1 {
+              ktdf.data_transfer from %cast[%arg1, %c0, %arg2, %c0] size [1, 1, 1, 64] to %l1[%c0, %c0, %c0, %c0] size [1, 1, 1, 64] {dataflow_scheduler.access_granularity = 64 : i64} : memref<12x1x64x64xf16, strided<[4096, 4096, 64, 1], offset: ?>, "DDR">, memref<12x1x64x64xf16, "L1">
+            } {loop_type = #ktdf.loop_type<parallel_loop>}
           } {loop_type = #ktdf.loop_type<parallel_loop>}
-        } {loop_type = #ktdf.loop_type<parallel_loop>}
-        memref.dealloc %l1 : memref<12x1x64x64xf16, "L1">
+          memref.dealloc %l1 : memref<12x1x64x64xf16, "L1">
+        }
       }
       return
     }
