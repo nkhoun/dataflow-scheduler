@@ -110,9 +110,14 @@ struct KTDFLowToDFIRPass
 
     // The run's symbols, numbered once for the whole module: nothing sets a
     // range of ids aside, so two functions cannot each start from the top. This
-    // also declares in the IR which symbol each of the run's inputs is, which
-    // is what lets a consumer read the numbering rather than work it out again.
-    SymbolAllocator symbols(module_op);
+    // also declares in the IR which symbol each of the run's inputs and launch
+    // loop variables that a program reads is, which is what lets a consumer
+    // read the numbering rather than work it out again. It fails where a kernel
+    // passes a program a value no symbol can be written for, having said so.
+    mlir::FailureOr<SymbolAllocator> allocated =
+        SymbolAllocator::build(module_op);
+    if (mlir::failed(allocated)) return signalPassFailure();
+    SymbolAllocator& symbols = *allocated;
 
     llvm::SmallVector<mlir::func::FuncOp, 4> funcs;
     module_op.walk([&](mlir::func::FuncOp func) { funcs.push_back(func); });
