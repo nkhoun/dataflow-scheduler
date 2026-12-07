@@ -22,6 +22,7 @@
 
 #include "dataflow-scheduler/Conversion/frontend/KTIRToScheduleIR/Passes.h"
 #include "dataflow-scheduler/Dialect/KTDF/KTDFDialect.h"
+#include "dataflow-scheduler/Utils/ProgramModules.h"
 #include "ktir/Dialect/KTDP/KTDP.h"
 #include "ktir/Dialect/SpyreOp/SpyreOpDialect.h"
 #include "llvm/Support/DebugLog.h"
@@ -105,6 +106,18 @@ struct KTIRLegalityCheckPass
 
     module.walk<mlir::WalkOrder::PreOrder>([&](mlir::Operation* op)
                                                -> mlir::WalkResult {
+      // The orchestration module is not KTIR. Extraction makes it, so on a
+      // first run there is none and everything is checked. On a re-run it
+      // holds the kernel an earlier run left, which launches programs that are
+      // already scheduled. A new kernel is in a program module of its own,
+      // which is checked.
+      if (auto child = mlir::dyn_cast<mlir::ModuleOp>(op);
+          child && child->getParentOp() == module &&
+          isOrchestratorModule(child)) {
+        LDBG(1) << "  skipping the orchestration module";
+        return mlir::WalkResult::skip();
+      }
+
       // Rule 1: loop-carried control flow.
       if (auto forOp = mlir::dyn_cast<mlir::scf::ForOp>(op)) {
         if (forOp.getNumRegionIterArgs() > 0) {

@@ -236,9 +236,16 @@ class SymbolAllocator {
   /// kernel argument at the top of the kernel, a loop variable at the top of
   /// the loop's body. Derived ids start after the last root's.
   ///
-  /// Only the kernel is walked, once; the programs are not. Where \p top has
-  /// no orchestration module there is no kernel and so no roots: the allocator
-  /// is empty, and no value of the run is one a symbol stands for.
+  /// Before anything is numbered, every `symbol.create_id` and
+  /// `symbol.create_symbol` anywhere under \p top is read, and numbering starts
+  /// below the lowest id they use, so that no id an earlier run handed out is
+  /// handed out again. A root already declared -- by an earlier run -- keeps
+  /// the id it was declared as and is not declared a second time.
+  ///
+  /// Beyond that scan, only the kernel is walked, once; the programs are not.
+  /// Where \p top has no orchestration module there is no kernel and so no
+  /// roots: the allocator is empty, and no value of the run is one a symbol
+  /// stands for.
   ///
   /// Every root is numbered, but declared only if a call is passed it or
   /// something the kernel computes from it: one no program reads keeps its id

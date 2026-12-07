@@ -40,6 +40,10 @@ def KTIRLegalityCheckPass : Pass<"ktir-legality-check", "mlir::ModuleOp"> {
     constructs: scf.for with loop-carried args, scf.while, compute ops outside
     {add, mul, sub}, or the ktdp distributed-memory-view / indirect-access-tile
     ops. Mutates nothing; legal input passes through.
+
+    The orchestration module (the unnamed child of the top-level module), if
+    there is one, is not checked: it is not KTIR. Extraction makes it, so it is
+    only there when the pipeline runs again on its own output.
   }];
   let constructor = "::scheduler::createKTIRLegalityCheckPass()";
   let dependentDialects = [

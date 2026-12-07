@@ -177,6 +177,29 @@ std::optional<int64_t> declaredIdOn(mlir::Value value) {
   return std::nullopt;
 }
 
+/// The first id under \p top that no `symbol.create_id` or
+/// `symbol.create_symbol` anywhere in it uses: one below the lowest id in use,
+/// or -1 where there is none.
+///
+/// Scheduled program modules are scanned too. They are never rewritten, but the
+/// ids an earlier run handed out there are still taken, and a new one equal to
+/// one of them would make two different values the same symbol.
+int64_t firstUnusedSymbolId(mlir::ModuleOp top) {
+  int64_t lowest = 0;
+  top.walk([&](mlir::Operation* op) {
+    if (auto declaration = mlir::dyn_cast<mlir::symbol::CreateIdOp>(op)) {
+      lowest = std::min(lowest, declaration.getSymbolId());
+    } else if (mlir::isa<mlir::symbol::CreateSymbolOp>(op)) {
+      // The id is a discardable attribute and need not be there.
+      if (auto id = op->getAttrOfType<mlir::IntegerAttr>("SymbolId"))
+        lowest = std::min(lowest, id.getInt());
+    }
+  });
+  if (lowest == std::numeric_limits<int64_t>::min())
+    llvm::report_fatal_error("symbol ids exhausted by the input");
+  return lowest - 1;
+}
+
 /// The kernel: the one function with a body in the orchestration module under
 /// \p top, or null where there is no orchestration module.
 ///
@@ -383,6 +406,12 @@ mlir::Operation* firstUnreadableStep(const ExpressionDAG& dag) {
 mlir::FailureOr<SymbolAllocator> SymbolAllocator::build(mlir::ModuleOp top) {
   SymbolAllocator symbols;
 
+  // Before anything is given an id: whatever ids the input already uses,
+  // whether an earlier run or a caller handed them out, are taken. On a first
+  // run there are none, and numbering starts at -1.
+  symbols.next_input_ = firstUnusedSymbolId(top);
+  symbols.next_derived_ = symbols.next_input_;
+
   // The kernel is the one function with a body in the orchestration module;
   // the rest of it is the declarations of the programs it calls. Without an
   // orchestration module nothing is launched, so there is nothing a symbol
@@ -421,7 +450,11 @@ void SymbolAllocator::numberKernelArguments(mlir::func::FuncOp kernel) {
     // it. Numbering still counts the position, so that what an id is follows
     // from the signature rather than from which arguments happened to be
     // addresses.
-    const int64_t id = takeRootId();
+    //
+    // An argument an earlier run declared keeps that id: the programs it
+    // scheduled read it by that id.
+    const std::optional<int64_t> existing = declaredIdOn(arg);
+    const int64_t id = existing ? *existing : takeRootId();
     if (!mlir::isa<mlir::IndexType>(arg.getType())) continue;
     roots_[arg] = id;
     LDBG(1) << "  " << kernel.getName() << " argument " << arg.getArgNumber()
@@ -466,7 +499,9 @@ SymbolAllocator::numberLoopInductionVarsAndCollectCalls(
       if (!mlir::isa<mlir::BlockArgument>(iv) ||
           !mlir::isa<mlir::IndexType>(iv.getType()))
         continue;
-      const int64_t id = takeRootId();
+      // As for a kernel argument, one already declared keeps its id.
+      const std::optional<int64_t> existing = declaredIdOn(iv);
+      const int64_t id = existing ? *existing : takeRootId();
       roots_[iv] = id;
       LDBG(1) << "  a loop variable of " << kernel.getName() << " is symbol "
               << id;
@@ -502,6 +537,9 @@ void SymbolAllocator::declareRoot(mlir::Value root, mlir::OpBuilder& builder,
   // declared there before it, so that the declarations in a block read in the
   // order they are first used.
   if (!declared.roots.insert(root).second) return;
+  // Declared already, by an earlier run: its id was taken from that
+  // declaration, and a second would say the same thing again.
+  if (declaredIdOn(root)) return;
   mlir::Block* owner = mlir::cast<mlir::BlockArgument>(root).getOwner();
   mlir::Operation*& last = declared.last[owner];
   if (last)
