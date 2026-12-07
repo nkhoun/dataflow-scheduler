@@ -22,57 +22,25 @@
 
 #include "dataflow-scheduler/Dialect/Symbol/Symbol.h"
 #include "dataflow-scheduler/Dialect/Uniform/Uniform.h"
+#include "dataflow-scheduler/Utils/ProgramModules.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
-#include "llvm/ADT/SetVector.h"
+#include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/Support/DebugLog.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/MathExtras.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/IR/IRMapping.h"
+#include "mlir/Interfaces/LoopLikeInterface.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
 
 #define DEBUG_TYPE "symbolic-start-address"
 
 using namespace scheduler;
 
 namespace {
-
-/// The outermost module enclosing \p op. Splitting a kernel into per-schedule
-/// programs puts each program's function in a module of its own beside the one
-/// holding the kernel, so a program function and the call that reaches it are
-/// only ever siblings under this module -- never in one symbol table.
-mlir::ModuleOp topLevelModuleOf(mlir::Operation* op) {
-  mlir::ModuleOp outermost;
-  for (mlir::Operation* parent = op->getParentOp(); parent;
-       parent = parent->getParentOp()) {
-    if (auto module = mlir::dyn_cast<mlir::ModuleOp>(parent))
-      outermost = module;
-  }
-  return outermost;
-}
-
-/// The one call to \p func under \p top, or null if there is no call or more
-/// than one.
-///
-/// Matched on the callee's name rather than through a symbol table: the call
-/// sits beside a private declaration of \p func in the caller's own module,
-/// which is a different operation from \p func itself.
-mlir::func::CallOp soleCallTo(mlir::ModuleOp top, mlir::func::FuncOp func) {
-  if (!top) return {};
-  mlir::func::CallOp found;
-  bool ambiguous = false;
-  top.walk([&](mlir::func::CallOp call) {
-    if (call.getCallee() != func.getName()) return mlir::WalkResult::advance();
-    if (found) {
-      ambiguous = true;
-      return mlir::WalkResult::interrupt();
-    }
-    found = call;
-    return mlir::WalkResult::advance();
-  });
-  return ambiguous ? mlir::func::CallOp() : found;
-}
 
 /// \p value as an argument of its function's entry block, or a null
 /// BlockArgument if it is not one. A block argument of some inner region -- a
@@ -193,98 +161,469 @@ std::optional<int64_t> evaluateAtUnit(mlir::Value value, mlir::Value unit) {
   return std::nullopt;
 }
 
+/// Gets the value \p id is already declared on in \p block, null if it is not.
+mlir::Value declaredIn(mlir::Block& block, int64_t id) {
+  for (auto declaration : block.getOps<mlir::symbol::CreateIdOp>())
+    if (declaration.getSymbolId() == id) return declaration.getInput();
+  return nullptr;
+}
+
+/// Gets the id a `symbol.create_id` on \p value declares it as, std::nullopt if
+/// there is none.
+std::optional<int64_t> declaredIdOn(mlir::Value value) {
+  for (mlir::Operation* user : value.getUsers())
+    if (auto declaration = mlir::dyn_cast<mlir::symbol::CreateIdOp>(user))
+      if (declaration.getInput() == value) return declaration.getSymbolId();
+  return std::nullopt;
+}
+
+/// The kernel: the one function with a body in the orchestration module under
+/// \p top, or null where there is no orchestration module.
+///
+/// Extraction puts the kernel in the orchestration module beside a declaration
+/// of each program it calls, and only ever one kernel; the stages before this
+/// one assume as much, so this does too. Fails, having reported it at the
+/// second, where there is more than one: which one's arguments the run's
+/// inputs are could only be guessed.
+mlir::FailureOr<mlir::func::FuncOp> kernelOf(mlir::ModuleOp top) {
+  for (auto child : top.getOps<mlir::ModuleOp>()) {
+    if (!isOrchestratorModule(child)) continue;
+    mlir::func::FuncOp kernel;
+    for (auto func : child.getOps<mlir::func::FuncOp>()) {
+      if (func.getBody().empty()) continue;
+      if (kernel) {
+        return func.emitError()
+               << "more than one function with a body in the orchestration "
+                  "module; @"
+               << kernel.getName() << " is already its kernel";
+      }
+      kernel = func;
+    }
+    return kernel;
+  }
+  return mlir::func::FuncOp();
+}
+
+//===----------------------------------------------------------------------===//
+// Collecting an expression
+//===----------------------------------------------------------------------===//
+
+/// An expression over values symbols stand for, as the operations computing it
+/// and what each of their operands is.
+///
+/// What it is for is up to whoever collected it: an address, a scalar, or a
+/// value a kernel passes to a program each has its own rules for which
+/// operations it may hold, and checks them against this.
+struct ExpressionTree {
+  /// The values symbols already stand for, each once, in the order the walk
+  /// met them; `root_ids` are their ids.
+  llvm::SmallVector<mlir::Value, 2> roots;
+  llvm::SmallVector<int64_t, 2> root_ids;
+  /// The per-grid queries, and what each is worth on each unit.
+  llvm::SmallVector<mlir::Value> per_unit_leaves;
+  llvm::SmallVector<llvm::DenseMap<mlir::Value, int64_t>> per_unit_constants;
+  /// The operations, every operand before the operations reading it. The last
+  /// one computes the value collected.
+  llvm::SmallVector<mlir::Operation*> steps;
+  /// What every value the walk met is.
+  llvm::DenseMap<mlir::Value, OperandRef> refs;
+
+  OperandRef refOf(mlir::Value value) const {
+    const auto found = refs.find(value);
+    assert(found != refs.end() && "an operand the walk never met");
+    return found->second;
+  }
+
+  /// Gets step \p index as a key describes it.
+  ExpressionStep stepAt(size_t index) const {
+    mlir::Operation* op = steps[index];
+    ExpressionStep step{op->getName(), {}};
+    for (mlir::Value operand : op->getOperands()) {
+      const OperandRef ref = refOf(operand);
+      assert((ref.kind != OperandRef::Kind::Step ||
+              static_cast<size_t>(ref.value) < index) &&
+             "steps out of order: an operand is computed after its reader");
+      step.operands.push_back(ref);
+    }
+    return step;
+  }
+};
+
+/// Collects the expression computing \p value, or returns std::nullopt if no
+/// value a symbol stands for is among what it is computed from.
+///
+/// A leaf is a value a symbol stands for, a constant, or a per-grid query over
+/// constants; anything else has to be an operation that could be cloned to
+/// rebuild it -- one result, no regions, no memory effects. Which of those
+/// operations may be in a definition is not judged here.
+///
+/// Fails at a leaf that is none of those: a block argument nothing stands for,
+/// such as a loop variable of a program or a unit's iter_arg, or an operation
+/// that could not be cloned. Reports it if \p report is set -- at the
+/// operation, or for a block argument at what computes \p value -- and fails
+/// silently if not, for a caller to whom a rejection is not an error.
+///
+/// Depth-first, operands before results and operand 0 first, so the steps come
+/// out in an order they can be rebuilt in even where a value is read twice, and
+/// the same arithmetic always comes out the same.
+mlir::FailureOr<std::optional<ExpressionTree>> collectExpression(
+    mlir::Value value, const SymbolAllocator& symbols, bool report) {
+  ExpressionTree tree;
+  // Each entry is an operation whose operands are being walked, and the index
+  // of the next one to walk.
+  llvm::SmallVector<std::pair<mlir::Operation*, unsigned>> stack;
+  llvm::SmallPtrSet<mlir::Operation*, 8> on_stack;
+
+  // Records \p current if it is a leaf or was met already, returning null;
+  // otherwise returns the operation to walk the operands of.
+  auto enter = [&](mlir::Value current) -> mlir::FailureOr<mlir::Operation*> {
+    if (tree.refs.contains(current)) return nullptr;
+
+    if (std::optional<int64_t> id = symbols.inputSymbolIdFor(current)) {
+      tree.refs[current] = {OperandRef::Kind::Input,
+                            static_cast<int64_t>(tree.roots.size())};
+      tree.roots.push_back(current);
+      tree.root_ids.push_back(*id);
+      return nullptr;
+    }
+    if (std::optional<int64_t> constant = mlir::getConstantIntValue(current)) {
+      tree.refs[current] = {OperandRef::Kind::Constant, *constant};
+      return nullptr;
+    }
+    if (std::optional<llvm::DenseMap<mlir::Value, int64_t>> per_unit =
+            perUnitConstantsOf(current)) {
+      tree.refs[current] = {OperandRef::Kind::PerUnitLeaf,
+                            static_cast<int64_t>(tree.per_unit_leaves.size())};
+      tree.per_unit_leaves.push_back(current);
+      tree.per_unit_constants.push_back(std::move(*per_unit));
+      return nullptr;
+    }
+
+    mlir::Operation* op = current.getDefiningOp();
+    // Only a cycle meets an operation again while its operands are still
+    // being walked, and no expression can be rebuilt from one.
+    if (!op || op->getNumResults() != 1 || op->getNumRegions() != 0 ||
+        !mlir::isMemoryEffectFree(op) || !on_stack.insert(op).second) {
+      if (!report) return mlir::failure();
+      if (op) {
+        return op->emitError() << "a value computed by '" << op->getName()
+                               << "' cannot be rebuilt as a symbol expression";
+      }
+      // A block argument has no operation of its own to point at.
+      mlir::Operation* site = value.getDefiningOp();
+      return (site ? site->emitError() : mlir::emitError(current.getLoc()))
+             << "a value computed from a block argument no symbol stands for, "
+                "such as a loop variable of a program, cannot be rebuilt as a "
+                "symbol expression";
+    }
+    return op;
+  };
+
+  mlir::FailureOr<mlir::Operation*> top = enter(value);
+  if (mlir::failed(top)) return mlir::failure();
+  if (*top) stack.push_back({*top, 0});
+
+  while (!stack.empty()) {
+    auto& [op, next] = stack.back();
+    if (next == op->getNumOperands()) {
+      on_stack.erase(op);
+      tree.refs[op->getResult(0)] = {OperandRef::Kind::Step,
+                                     static_cast<int64_t>(tree.steps.size())};
+      tree.steps.push_back(op);
+      stack.pop_back();
+      continue;
+    }
+    // `op` and `next` are not used past the push, which may reallocate.
+    mlir::FailureOr<mlir::Operation*> child = enter(op->getOperand(next++));
+    if (mlir::failed(child)) return mlir::failure();
+    if (*child) stack.push_back({*child, 0});
+  }
+
+  if (tree.roots.empty()) return std::optional<ExpressionTree>();
+  return std::optional<ExpressionTree>(std::move(tree));
+}
+
+/// Whether a value a symbol stands for is among those \p value is computed
+/// from, following any operation's operands.
+///
+/// Separate from collectExpression, and looking through what that rejects,
+/// because whether an operation that cannot be read back is an error depends on
+/// this: over constants the address is just a constant, and over a symbol it is
+/// one no definition can be written for.
+bool reachesRoot(mlir::Value value, const SymbolAllocator& symbols) {
+  llvm::DenseSet<mlir::Value> reached;
+  llvm::SmallVector<mlir::Value> pending{value};
+  while (!pending.empty()) {
+    mlir::Value current = pending.pop_back_val();
+    if (!reached.insert(current).second) continue;
+    if (symbols.inputSymbolIdFor(current)) return true;
+    if (mlir::Operation* op = current.getDefiningOp())
+      for (mlir::Value operand : op->getOperands()) pending.push_back(operand);
+  }
+  return false;
+}
+
+/// The first step of \p tree a definition cannot be written with, null if every
+/// one can.
+mlir::Operation* firstUnreadableStep(const ExpressionTree& tree) {
+  for (mlir::Operation* step : tree.steps)
+    if (!readableAsDefinition(step)) return step;
+  return nullptr;
+}
+
 }  // namespace
 
 //===----------------------------------------------------------------------===//
 // SymbolAllocator
 //===----------------------------------------------------------------------===//
 
-SymbolAllocator::SymbolAllocator(mlir::ModuleOp top) {
-  // The kernels: the functions with bodies that nothing calls. Their arguments
-  // are what the run takes in.
-  llvm::SmallVector<mlir::func::FuncOp> kernels;
-  top.walk([&](mlir::func::FuncOp func) {
-    if (!func.getBody().empty() && !soleCallTo(top, func))
-      kernels.push_back(func);
-    // Nothing nests a function in another, so the body holds no kernel to find.
-    return mlir::WalkResult::skip();
-  });
+mlir::FailureOr<SymbolAllocator> SymbolAllocator::build(mlir::ModuleOp top) {
+  SymbolAllocator symbols;
 
-  for (mlir::func::FuncOp kernel : kernels) {
-    mlir::OpBuilder builder(kernel.getContext());
-    builder.setInsertionPointToStart(&kernel.getBody().front());
-    for (mlir::BlockArgument arg : kernel.getArguments()) {
-      // An argument of any other type is not an address and no symbol stands
-      // for it. Numbering still counts the position, so that what an id is
-      // follows from the signature rather than from which arguments happened to
-      // be addresses.
-      if (mlir::isa<mlir::IndexType>(arg.getType())) {
-        mlir::symbol::CreateIdOp::create(builder, arg.getLoc(), arg,
-                                         next_input_);
-        LDBG(1) << "  " << kernel.getName() << " argument "
-                << arg.getArgNumber() << " is symbol " << next_input_;
-      }
-      // Ids only ever descend, and a negative id is what marks one as a symbol,
-      // so a wrap would hand out a positive number that means something else.
-      // It takes 2^63 arguments to get here, but an id that is silently not a
-      // symbol is not a failure anything downstream would catch.
-      if (next_input_ == std::numeric_limits<int64_t>::min())
-        llvm::report_fatal_error(
-            "symbol ids exhausted numbering the run's "
-            "inputs");
-      --next_input_;
-    }
+  // The kernel is the one function with a body in the orchestration module;
+  // the rest of it is the declarations of the programs it calls. Without an
+  // orchestration module nothing is launched, so there is nothing a symbol
+  // could stand for.
+  mlir::FailureOr<mlir::func::FuncOp> found_kernel = kernelOf(top);
+  if (mlir::failed(found_kernel)) return mlir::failure();
+  mlir::func::FuncOp kernel = *found_kernel;
+  if (!kernel) return symbols;
+
+  // In this order, which is what the ids are: the kernel's arguments, then its
+  // loop variables, then whatever is derived from them.
+  symbols.numberKernelArguments(kernel);
+  llvm::SmallVector<mlir::func::CallOp> calls =
+      symbols.numberLoopInductionVarsAndCollectCalls(kernel);
+  symbols.next_derived_ = symbols.next_input_;
+  mlir::OpBuilder builder(top.getContext());
+  if (mlir::failed(symbols.declareComputedCallOperands(calls, builder)))
+    return mlir::failure();
+
+  return symbols;
+}
+
+int64_t SymbolAllocator::takeRootId() {
+  // Ids only ever descend, and a negative id is what marks one as a symbol, so
+  // a wrap would hand out a positive number that means something else. It
+  // takes 2^63 roots to get here, but an id that is silently not a symbol is
+  // not a failure anything downstream would catch.
+  if (next_input_ == std::numeric_limits<int64_t>::min())
+    llvm::report_fatal_error("symbol ids exhausted numbering the run's inputs");
+  return next_input_--;
+}
+
+void SymbolAllocator::numberKernelArguments(mlir::func::FuncOp kernel) {
+  for (mlir::BlockArgument arg : kernel.getArguments()) {
+    // An argument of any other type is not an address and no symbol stands for
+    // it. Numbering still counts the position, so that what an id is follows
+    // from the signature rather than from which arguments happened to be
+    // addresses.
+    const int64_t id = takeRootId();
+    if (!mlir::isa<mlir::IndexType>(arg.getType())) continue;
+    roots_[arg] = id;
+    LDBG(1) << "  " << kernel.getName() << " argument " << arg.getArgNumber()
+            << " is symbol " << id;
   }
-  next_derived_ = next_input_;
+}
+
+llvm::SmallVector<mlir::func::CallOp>
+SymbolAllocator::numberLoopInductionVarsAndCollectCalls(
+    mlir::func::FuncOp kernel) {
+  llvm::SmallVector<mlir::func::CallOp> calls;
+
+  // Every loop of the kernel, in one walk, whether or not a call sits in it:
+  // an id a loop variable never needs costs nothing, and finding out which
+  // loops launch a program would mean walking each loop's body again.
+  kernel.walk<mlir::WalkOrder::PreOrder>([&](mlir::Operation* op) {
+    // Every call, by its callee's name. Matched on the name rather than
+    // through a symbol table: a call sits beside a private declaration of its
+    // callee in the orchestration module, which is a different operation from
+    // the function, and the function is in a program module of its own. Only
+    // the kernel's calls: a program calls nothing, since extraction never puts
+    // control flow, and so never a call, inside one.
+    if (auto call = mlir::dyn_cast<mlir::func::CallOp>(op)) {
+      calls.push_back(call);
+      auto [found, inserted] = calls_.try_emplace(call.getCallee(), call);
+      if (!inserted) found->second = mlir::func::CallOp();
+      return;
+    }
+
+    auto loop = mlir::dyn_cast<mlir::LoopLikeOpInterface>(op);
+    if (!loop) return;
+    std::optional<llvm::SmallVector<mlir::Value>> ivs =
+        loop.getLoopInductionVars();
+    if (!ivs) return;
+
+    // Numbered whether or not a program reads it, so that which id a loop
+    // variable is follows from the loops rather than from what the calls in
+    // them happen to pass. Declared only once a call is found to read it.
+    for (mlir::Value iv : *ivs) {
+      // A block argument, because a root is declared at the top of the block
+      // it is an argument of.
+      if (!mlir::isa<mlir::BlockArgument>(iv) ||
+          !mlir::isa<mlir::IndexType>(iv.getType()))
+        continue;
+      const int64_t id = takeRootId();
+      roots_[iv] = id;
+      LDBG(1) << "  a loop variable of " << kernel.getName() << " is symbol "
+              << id;
+    }
+  });
+  return calls;
+}
+
+struct SymbolAllocator::RootDeclarations {
+  llvm::DenseSet<mlir::Value> roots;
+  /// The last declaration put at the top of each block.
+  llvm::DenseMap<mlir::Block*, mlir::Operation*> last;
+};
+
+mlir::LogicalResult SymbolAllocator::declareComputedCallOperands(
+    llvm::ArrayRef<mlir::func::CallOp> calls, mlir::OpBuilder& builder) {
+  // A root is declared once a call is found to read it, directly or through
+  // arithmetic, and not otherwise: one nothing reads keeps its id reserved and
+  // says nothing.
+  mlir::OpBuilder::InsertionGuard guard(builder);
+  RootDeclarations declared;
+  for (mlir::func::CallOp call : calls)
+    for (mlir::Value operand : call.getOperands())
+      if (mlir::failed(declareCallOperand(call, operand, builder, declared)))
+        return mlir::failure();
+  return mlir::success();
+}
+
+void SymbolAllocator::declareRoot(mlir::Value root, mlir::OpBuilder& builder,
+                                  RootDeclarations& declared) {
+  // At the top of the block it is an argument of -- the kernel's entry for a
+  // kernel argument, the loop's body for a loop variable -- after any root
+  // declared there before it, so that the declarations in a block read in the
+  // order they are first used.
+  if (!declared.roots.insert(root).second) return;
+  mlir::Block* owner = mlir::cast<mlir::BlockArgument>(root).getOwner();
+  mlir::Operation*& last = declared.last[owner];
+  if (last)
+    builder.setInsertionPointAfter(last);
+  else
+    builder.setInsertionPointToStart(owner);
+  last = mlir::symbol::CreateIdOp::create(builder, root.getLoc(), root,
+                                          roots_.lookup(root))
+             .getOperation();
+}
+
+mlir::LogicalResult SymbolAllocator::declareCallOperand(
+    mlir::func::CallOp call, mlir::Value operand, mlir::OpBuilder& builder,
+    RootDeclarations& declared) {
+  // What a program can be told by a symbol: an index the kernel computed. A
+  // constant, a root, or a value already declared needs nothing more.
+  if (!mlir::isa<mlir::IndexType>(operand.getType())) return mlir::success();
+  if (mlir::getConstantIntValue(operand)) return mlir::success();
+  if (roots_.contains(operand)) {
+    declareRoot(operand, builder, declared);
+    return mlir::success();
+  }
+  if (derived_operands_.contains(operand)) return mlir::success();
+
+  mlir::FailureOr<std::optional<ExpressionTree>> collected =
+      collectExpression(operand, *this, /*report=*/true);
+  if (mlir::failed(collected)) return mlir::failure();
+  // Arithmetic over constants alone is a number the compiler knows, as much as
+  // a constant is.
+  if (!collected->has_value()) return mlir::success();
+  const ExpressionTree& tree = **collected;
+  // A per-grid query means nothing here: a kernel is not run per grid element,
+  // its programs are.
+  if (!tree.per_unit_leaves.empty()) {
+    return tree.per_unit_leaves.front().getDefiningOp()->emitError()
+           << "@" << call.getCallee()
+           << " is passed a value computed from a per-grid query, which has no "
+              "single value in a kernel";
+  }
+  if (mlir::Operation* unreadable = firstUnreadableStep(tree)) {
+    return unreadable->emitError()
+           << "@" << call.getCallee() << " is passed a value computed by '"
+           << unreadable->getName()
+           << "', which a symbol's definition cannot be written with";
+  }
+
+  // Declared in place, a symbol per step since a definition is one operator
+  // over symbols and constants: the arithmetic is already in the kernel, next
+  // to the roots it reads, so there is nothing to rebuild.
+  //
+  // One id per value rather than per key. Nothing is copied here, so a value is
+  // what identifies a step, and a step another operand shares -- or the same
+  // operand passed twice -- keeps the declaration it has.
+  int64_t id = 0;
+  for (mlir::Operation* step : tree.steps) {
+    mlir::Value result = step->getResult(0);
+    if (std::optional<int64_t> existing = declaredIdOn(result)) {
+      id = *existing;
+      continue;
+    }
+    id = takeDerivedId();
+    builder.setInsertionPointAfter(step);
+    mlir::symbol::CreateIdOp::create(builder, step->getLoc(), result, id);
+  }
+  derived_operands_[operand] = id;
+  for (mlir::Value root : tree.roots) declareRoot(root, builder, declared);
+  LDBG(1) << "  the kernel passes @" << call.getCallee() << " symbol " << id
+          << ", over " << tree.roots.size() << " root(s)";
+  return mlir::success();
+}
+
+int64_t SymbolAllocator::takeDerivedId() {
+  if (next_derived_ == std::numeric_limits<int64_t>::min())
+    llvm::report_fatal_error("symbol ids exhausted deriving addresses");
+  return next_derived_--;
 }
 
 std::pair<int64_t, bool> SymbolAllocator::derivedIdFor(const DerivedKey& key) {
   const auto found = derived_.find(key);
   if (found != derived_.end()) return {found->second, false};
-  if (next_derived_ == std::numeric_limits<int64_t>::min())
-    llvm::report_fatal_error("symbol ids exhausted deriving addresses");
-  const int64_t id = next_derived_--;
+  const int64_t id = takeDerivedId();
   derived_.insert({key, id});
   return {id, true};
+}
+
+mlir::func::CallOp SymbolAllocator::soleCallTo(mlir::func::FuncOp func) const {
+  return calls_.lookup(func.getName());
 }
 
 void SymbolAllocator::declareInputsIn(mlir::func::FuncOp func,
                                       mlir::OpBuilder& builder) const {
   for (mlir::BlockArgument arg : func.getArguments()) {
     std::optional<int64_t> input = inputSymbolIdFor(arg);
-    // A constant the caller had, or something it computed: not an input, so no
-    // symbol of the run stands for it.
+    // A constant the caller had: no symbol of the run stands for it.
     if (!input) continue;
     mlir::symbol::CreateIdOp::create(builder, arg.getLoc(), arg, *input);
   }
 }
 
 std::optional<int64_t> SymbolAllocator::inputSymbolIdFor(
-    mlir::Value address) const {
-  mlir::BlockArgument arg = asFunctionArgument(address);
-  if (!arg) return std::nullopt;
+    mlir::Value value) const {
+  if (const auto root = roots_.find(value); root != roots_.end())
+    return root->second;
 
-  mlir::ModuleOp top = topLevelModuleOf(arg.getOwner()->getParentOp());
-
-  // Walk up the calls that pass this argument along. The loop ends at the
-  // top-level function -- the kernel, whose signature is the run's own inputs.
-  for (unsigned depth = 0; depth <= kMaxCallDepth; ++depth) {
+  // Walk up the calls that pass this argument along, until what is passed is a
+  // root or something the kernel declared as computed from roots.
+  mlir::BlockArgument arg = asFunctionArgument(value);
+  for (unsigned depth = 0; arg && depth <= kMaxCallDepth; ++depth) {
     auto func = mlir::cast<mlir::func::FuncOp>(arg.getOwner()->getParentOp());
-    mlir::func::CallOp call = soleCallTo(top, func);
-    if (!call) {
-      if (!mlir::isa<mlir::IndexType>(arg.getType())) return std::nullopt;
-      return -static_cast<int64_t>(arg.getArgNumber()) - 1;
-    }
+    mlir::func::CallOp call = soleCallTo(func);
+    if (!call) return std::nullopt;
 
-    mlir::Value arg_passed = call.getOperand(arg.getArgNumber());
-    mlir::BlockArgument outer = asFunctionArgument(arg_passed);
-    // A constant, or something the caller computed: arg_passed is not an input.
-    if (!outer) return std::nullopt;
-    arg = outer;
+    mlir::Value passed = call.getOperand(arg.getArgNumber());
+    if (const auto root = roots_.find(passed); root != roots_.end())
+      return root->second;
+    if (const auto derived = derived_operands_.find(passed);
+        derived != derived_operands_.end())
+      return derived->second;
+    // A constant, or anything else that is not an argument passed along.
+    arg = asFunctionArgument(passed);
   }
 
-  LDBG(1) << "  gave up tracing an address through " << kMaxCallDepth
-          << " calls";
+  if (arg)
+    LDBG(1) << "  gave up tracing an address through " << kMaxCallDepth
+            << " calls";
   return std::nullopt;
 }
 
@@ -296,83 +635,36 @@ mlir::FailureOr<std::optional<SymbolicAddress>>
 scheduler::takeSymbolicAddressApart(mlir::Value address,
                                     mlir::dataflow::ProgramUnitOp pu,
                                     const SymbolAllocator& symbols) {
+  // Whether a value a symbol stands for is among those this address is computed
+  // from has to be settled before anything else in the expression can be
+  // called an error. An operator whose definition cannot be read back is fine
+  // over constants, where the address is just a constant, and fatal over a
+  // symbol; only the whole expression says which of the two this is.
+  if (!reachesRoot(address, symbols)) return std::optional<SymbolicAddress>();
+
+  // Then the expression itself, with every leaf classified. A leaf is a value a
+  // symbol stands for, a constant, or a per-grid query -- and nothing else,
+  // because nothing else has a value this can say per grid element.
+  mlir::FailureOr<std::optional<ExpressionTree>> collected =
+      collectExpression(address, symbols, /*report=*/true);
+  if (mlir::failed(collected)) return mlir::failure();
+  if (!collected->has_value()) return std::optional<SymbolicAddress>();
+  ExpressionTree& tree = **collected;
+
+  if (mlir::Operation* unreadable = firstUnreadableStep(tree)) {
+    return unreadable->emitError(
+        "start address is computed from a run input by an operation whose "
+        "definition cannot be written as a symbol expression");
+  }
+
   SymbolicAddress taken;
-
-  // The set of values this address is computed from, walked first only to
-  // answer whether a run input is among them. That has to be settled before
-  // anything else in the expression can be called an error. An operator whose
-  // definition cannot be read back is fine over constants, where the address is
-  // just a constant, and fatal over an input; only the whole expression says
-  // which of the two this is.
-  llvm::DenseSet<mlir::Value> reached;
-  llvm::SmallVector<mlir::Value> pending{address};
-  bool rooted = false;
-  while (!pending.empty()) {
-    mlir::Value value = pending.pop_back_val();
-    if (!reached.insert(value).second) continue;
-    if (symbols.inputSymbolIdFor(value)) {
-      rooted = true;
-      break;
-    }
-    if (mlir::Operation* op = value.getDefiningOp())
-      for (mlir::Value operand : op->getOperands()) pending.push_back(operand);
-  }
-  if (!rooted) return std::optional<SymbolicAddress>();
-
-  // Then depth-first again, collecting the ops in the order they have to be
-  // rebuilt and classifying every leaf. A leaf is the input the address is
-  // rooted at, a constant, or a per-grid query -- and nothing else, because
-  // nothing else has a value this can say per grid element.
-  llvm::SetVector<mlir::Value> visited;
-  llvm::SmallVector<mlir::Value> worklist{address};
-  llvm::SmallVector<mlir::Operation*> ops;
-  llvm::SmallVector<llvm::DenseMap<mlir::Value, int64_t>> per_unit_constants;
-
-  while (!worklist.empty()) {
-    mlir::Value value = worklist.pop_back_val();
-    if (!visited.insert(value)) continue;
-
-    if (std::optional<int64_t> input = symbols.inputSymbolIdFor(value)) {
-      if (taken.root && taken.root != value) {
-        return address.getDefiningOp()->emitError(
-            "start address is computed from more than one run input, so no "
-            "single symbol stands for it");
-      }
-      taken.input = *input;
-      taken.root = value;
-      continue;
-    }
-
-    // A constant contributes itself and nothing per grid element.
-    if (mlir::getConstantIntValue(value)) continue;
-
-    if (std::optional<llvm::DenseMap<mlir::Value, int64_t>> per_unit =
-            perUnitConstantsOf(value)) {
-      taken.per_unit_leaves.push_back(value);
-      per_unit_constants.push_back(std::move(*per_unit));
-      continue;
-    }
-
-    mlir::Operation* op = value.getDefiningOp();
-    if (!op) {
-      // A block argument that is not an input: a loop induction variable, or a
-      // unit iter_arg. An address the run has to resolve cannot be built from
-      // one -- there would be nothing to write down for it.
-      return address.getDefiningOp()->emitError(
-          "start address is computed from a run input and from a value that "
-          "only exists while the program runs, so no symbol stands for it");
-    }
-    if (!readableAsDefinition(op)) {
-      return op->emitError(
-          "start address is computed from a run input by an operation whose "
-          "definition cannot be written as a symbol expression");
-    }
-    ops.push_back(op);
-    for (mlir::Value operand : op->getOperands()) worklist.push_back(operand);
-  }
-
-  // Roots-last, so rebuilding in order always has its operands already built.
-  for (mlir::Operation* op : llvm::reverse(ops)) taken.expression.push_back(op);
+  taken.roots = std::move(tree.roots);
+  taken.inputs = std::move(tree.root_ids);
+  taken.expression = tree.steps;
+  for (size_t index = 0; index < tree.steps.size(); ++index)
+    taken.steps.push_back(tree.stepAt(index));
+  taken.per_unit_leaves = std::move(tree.per_unit_leaves);
+  const auto& per_unit_constants = tree.per_unit_constants;
 
   // What each unit's copy of the per-grid leaves is. Every leaf has to say
   // something for every unit the program runs on, or the map cannot be keyed.
@@ -394,7 +686,8 @@ scheduler::takeSymbolicAddressApart(mlir::Value address,
     }
   }
 
-  LDBG(1) << "  start address is symbol " << taken.input << " through "
+  LDBG(1) << "  start address is over " << taken.roots.size()
+          << " symbol(s), first " << taken.inputs.front() << ", through "
           << taken.expression.size() << " op(s), "
           << taken.per_unit_terms.size() << " per-grid value(s)";
   return std::optional<SymbolicAddress>(std::move(taken));
@@ -413,17 +706,11 @@ namespace {
 DerivedKey keyFor(const SymbolicAddress& taken, llvm::ArrayRef<int64_t> terms,
                   int64_t displacement, int64_t word_size, size_t through) {
   DerivedKey key;
-  key.root = taken.root;
+  key.roots.assign(taken.roots.begin(), taken.roots.end());
   key.offset = displacement;
   key.terms.assign(terms.begin(), terms.end());
   key.word_size = word_size;
-  for (mlir::Operation* op :
-       llvm::ArrayRef<mlir::Operation*>(taken.expression).take_front(through)) {
-    llvm::SmallVector<std::optional<int64_t>, 2> operands;
-    for (mlir::Value operand : op->getOperands())
-      operands.push_back(mlir::getConstantIntValue(operand));
-    key.expression.push_back({op->getName(), std::move(operands)});
-  }
+  key.expression.assign(taken.steps.begin(), taken.steps.begin() + through);
   return key;
 }
 
@@ -431,9 +718,9 @@ DerivedKey keyFor(const SymbolicAddress& taken, llvm::ArrayRef<int64_t> terms,
 /// constant \p terms gives it, adds \p displacement, declares the result as a
 /// symbol of its own and returns that symbol's id.
 ///
-/// Where the expression is empty and nothing is displaced the address is the
-/// input itself, so there is nothing to derive and the input's own id is the
-/// answer.
+/// Where what is left once it is folded is one of the roots and nothing is
+/// displaced, the address is that root itself, so there is nothing to derive
+/// and the root's own id is the answer.
 int64_t declareDerived(const SymbolicAddress& taken,
                        llvm::ArrayRef<int64_t> terms, int64_t displacement,
                        int64_t word_size, SymbolAllocator& symbols,
@@ -465,7 +752,10 @@ int64_t declareDerived(const SymbolicAddress& taken,
   // Leaving that as `input + 0` and letting canonicalization fold it later
   // would leave a symbol declared on a value nothing computes, which reads back
   // as a symbol with no definition at all.
-  mlir::Value result = taken.root;
+  // An empty expression is an address that is a root itself, and so has one.
+  assert((!taken.expression.empty() || taken.roots.size() == 1) &&
+         "an address with no expression over more than one root");
+  mlir::Value result = taken.roots.front();
   for (auto [index, op] : llvm::enumerate(taken.expression)) {
     mlir::Operation* clone = builder.clone(*op, mapping);
     llvm::SmallVector<mlir::Value> folded;
@@ -505,15 +795,15 @@ int64_t declareDerived(const SymbolicAddress& taken,
     result = note(mlir::arith::AddIOp::create(builder, loc, result, by));
   }
 
-  // `result` is the byte address now: the input, plus this grid element's
-  // share, plus whatever displaced it. Where nothing was added to it, it is the
-  // input itself and the input's own symbol stands for it.
-  const bool derived_in_bytes = result != taken.root;
+  // `result` is the byte address now: the roots, combined with this grid
+  // element's share and whatever displaced it. Where that all folded away and
+  // what is left is one of the roots, that root's own symbol stands for it.
+  const auto* const same_as_root = llvm::find(taken.roots, result);
 
   if (word_size == 1) {
-    if (!derived_in_bytes) {
+    if (same_as_root != taken.roots.end()) {
       discardBuilt();
-      return taken.input;
+      return taken.inputs[same_as_root - taken.roots.begin()];
     }
     const auto [id, fresh] = symbols.derivedIdFor(
         keyFor(taken, terms, displacement, word_size, taken.expression.size()));
@@ -589,9 +879,9 @@ mlir::FailureOr<scheduler::Displacement> scheduler::takeDisplacementApart(
     if (!by) {
       mlir::Operation* site = value.getDefiningOp();
       return (site ? site->emitError() : pu.emitError())
-             << "the start address is computed from a run input and displaced "
-                "by a value only known while the program runs, so no symbol "
-                "stands for it";
+             << "a start address from a run input, displaced by an offset "
+                "that depends on a run input, a loop variable or anything else "
+                "only known while the program runs, is not supported";
     }
     per_unit.emplace_back(unit, *by);
   }
@@ -670,70 +960,20 @@ mlir::Value scheduler::createSymbolicStartAddress(mlir::OpBuilder& builder,
 // Symbols for runtime scalars
 //===----------------------------------------------------------------------===//
 
-namespace {
-
-/// Gets \p op as one step of an expression: its operator, and the constant each
-/// of its operands carries.
-ExpressionStep stepOf(mlir::Operation* op) {
-  ExpressionStep step{op->getName(), {}};
-  for (mlir::Value operand : op->getOperands())
-    step.operands.push_back(mlir::getConstantIntValue(operand));
-  return step;
-}
-
-/// Gets the value \p id is already declared on in \p entry, null if it is not.
-mlir::Value declaredIn(mlir::Block& entry, int64_t id) {
-  for (auto declaration : entry.getOps<mlir::symbol::CreateIdOp>())
-    if (declaration.getSymbolId() == id) return declaration.getInput();
-  return nullptr;
-}
-
-/// Collects into \p steps the operations computing \p value, operands before
-/// results, and sets \p root to the input they start from.
-///
-/// Fails if there is no single input to start from, or if a step cannot be
-/// written as a definition.
-mlir::LogicalResult collectSteps(mlir::Value value,
-                                 const SymbolAllocator& symbols,
-                                 mlir::Value& root,
-                                 llvm::SmallVectorImpl<mlir::Operation*>& steps,
-                                 llvm::DenseSet<mlir::Operation*>& seen) {
-  if (symbols.inputSymbolIdFor(value).has_value()) {
-    if (root && root != value) return mlir::failure();
-    root = value;
-    return mlir::success();
-  }
-
-  mlir::Operation* op = value.getDefiningOp();
-  if (!op) return mlir::failure();
-  if (op->getNumResults() != 1 || op->getNumRegions() != 0 ||
-      !mlir::isMemoryEffectFree(op)) {
-    return mlir::failure();
-  }
-  if (!seen.insert(op).second) return mlir::success();
-
-  for (mlir::Value operand : op->getOperands())
-    if (mlir::failed(collectSteps(operand, symbols, root, steps, seen)))
-      return mlir::failure();
-
-  steps.push_back(op);
-  return mlir::success();
-}
-
-}  // namespace
-
 mlir::FailureOr<int64_t> scheduler::declareScalarSymbol(
     mlir::Value value, mlir::func::FuncOp program, SymbolAllocator& symbols) {
-  mlir::Value root;
-  llvm::SmallVector<mlir::Operation*> steps;
-  llvm::DenseSet<mlir::Operation*> seen;
-  if (mlir::failed(collectSteps(value, symbols, root, steps, seen)) || !root) {
-    LDBG(1) << "  " << value << " is not an expression over one input";
+  // A per-grid query is refused: a register is filled once for the program,
+  // not once per grid element.
+  // Not reported: to the pattern asking, a value that is not a symbol is a
+  // fill this lowering does not apply to, not an error.
+  mlir::FailureOr<std::optional<ExpressionTree>> collected =
+      collectExpression(value, symbols, /*report=*/false);
+  if (mlir::failed(collected) || !collected->has_value() ||
+      !(*collected)->per_unit_leaves.empty()) {
+    LDBG(1) << "  " << value << " is not an expression over symbols";
     return mlir::failure();
   }
-
-  int64_t id = *symbols.inputSymbolIdFor(root);
-  if (steps.empty()) return id;
+  const ExpressionTree& tree = **collected;
 
   // The arithmetic is rebuilt next to the program: the DataflowIR handed to
   // code generation must not read a value only a caller could supply.
@@ -741,14 +981,38 @@ mlir::FailureOr<int64_t> scheduler::declareScalarSymbol(
   mlir::OpBuilder builder(program.getContext());
   builder.setInsertionPoint(entry.getTerminator());
 
+  // What the program's own arguments are, where nothing has said so yet: a
+  // program that builds no memory view has not had its inputs declared, and a
+  // definition over an argument nothing declares could not be resolved. Only
+  // the program's own arguments: a kernel's are declared by the allocator, once
+  // a call is found to read them.
+  for (auto [root, root_id] : llvm::zip(tree.roots, tree.root_ids)) {
+    auto arg = mlir::dyn_cast<mlir::BlockArgument>(root);
+    if (!arg || arg.getOwner() != &entry || declaredIdOn(arg)) continue;
+    mlir::symbol::CreateIdOp::create(builder, arg.getLoc(), arg, root_id);
+  }
+
+  // The value is a root itself.
+  if (tree.steps.empty()) return tree.root_ids.front();
+
   mlir::IRMapping mapping;
   DerivedKey key;
-  key.root = root;
-  for (mlir::Operation* step : steps) {
+  key.roots.assign(tree.roots.begin(), tree.roots.end());
+  int64_t id = 0;
+  for (auto [index, step] : llvm::enumerate(tree.steps)) {
+    // A constant is a leaf of the expression rather than a step, but it can be
+    // defined anywhere in the program, so it is copied beside the step too.
+    for (mlir::Value operand : step->getOperands()) {
+      if (tree.refOf(operand).kind != OperandRef::Kind::Constant ||
+          mapping.contains(operand))
+        continue;
+      if (mlir::Operation* constant = operand.getDefiningOp())
+        builder.clone(*constant, mapping);
+    }
     mlir::Operation* clone = builder.clone(*step, mapping);
+    key.expression.push_back(tree.stepAt(index));
     if (clone->hasTrait<mlir::OpTrait::ConstantLike>()) continue;
 
-    key.expression.push_back(stepOf(step));
     id = symbols.derivedIdFor(key).first;
 
     // One declaration per id, since two would say the symbol is two different
