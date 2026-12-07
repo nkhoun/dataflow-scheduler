@@ -56,221 +56,50 @@
 // CHECK-NEXT:       %[[GET_UNIT_10:.*]] = dataflow.get_unit {name = "ddr", type = "ddr"} : index
 // CHECK-NEXT:       %[[GET_UNIT_11:.*]] = dataflow.get_unit {core = 0 : i32, name = "C0-l1", type = "l1"} : index
 // CHECK-NEXT:       %[[GET_UNIT_12:.*]] = dataflow.get_unit {core = 1 : i32, name = "C1-l1", type = "l1"} : index
-// CHECK-NEXT:       dataflow.program_unit iter_arg : %[[VAL_0:.*]] -> (%[[GET_UNIT_0]], %[[GET_UNIT_1]]) : {
-// CHECK-NEXT:         dataflow.program_unit iter_arg : %[[VAL_1:.*]] -> (%[[GET_UNIT_0]], %[[GET_UNIT_1]]) : {
-// CHECK-NEXT:           %[[DEF_IMMUTABLE_MAPPING_0:.*]] = uniform.def_immutable_mapping({{\[}}%[[GET_UNIT_0]] -> %[[GET_UNIT_11]]], {{\[}}%[[GET_UNIT_1]] -> %[[GET_UNIT_12]]]):index
-// CHECK-NEXT:           %[[QUERY_MAP_0:.*]] = uniform.query_map(map:%[[DEF_IMMUTABLE_MAPPING_0]], key:%[[VAL_1]]) : index
-// CHECK-NEXT:           %[[GET_LOGICAL_MEMORY_VIEW_0:.*]] = dataflow.get_logical_memory_view %[[GET_UNIT_10]], %[[CONSTANT_3]] {layout_map = #[[$ATTR_0]]} : index, index, memref<12x1x64x64xf16>
-// CHECK-NEXT:           %[[GET_LOGICAL_MEMORY_VIEW_1:.*]] = dataflow.get_logical_memory_view %[[QUERY_MAP_0]], %[[CONSTANT_1]] {layout_map = #[[$ATTR_0]]} : index, index, memref<12x1x64x64xf16>
-// CHECK-NEXT:           scf.for %[[VAL_2:.*]] = %[[CONSTANT_7]] to %[[CONSTANT_5]] step %[[CONSTANT_6]] {
-// CHECK-NEXT:             scf.for %[[VAL_3:.*]] = %[[CONSTANT_7]] to %[[CONSTANT_4]] step %[[CONSTANT_6]] {
-// CHECK-NEXT:               agen.composite_load_and_store src:%[[GET_LOGICAL_MEMORY_VIEW_0]]{{\[}}%[[VAL_2]], %[[CONSTANT_7]], %[[VAL_3]], %[[CONSTANT_7]]] dst:%[[GET_LOGICAL_MEMORY_VIEW_1]]{{\[}}%[[CONSTANT_7]], %[[CONSTANT_7]], %[[CONSTANT_7]], %[[CONSTANT_7]]]
-// CHECK-NEXT:                time_symbols(), load_iv(%[[VAL_4:.*]]:vector<64xf16>)
-// CHECK-NEXT:                {load_order = #[[$ATTR_1]], load_set = #[[$ATTR_7]], load_time_addr_map = #[[$ATTR_2]], store_order = #[[$ATTR_1]], store_set = #[[$ATTR_7]], store_time_addr_map = #[[$ATTR_2]], time_order = #[[$ATTR_3]], time_set = #[[$ATTR_8]]}
-// CHECK-NEXT:               {
-// CHECK-NEXT:                 agen.yield
-// CHECK-NEXT:               } : memref<12x1x64x64xf16>, memref<12x1x64x64xf16>
-// CHECK-NEXT:             } {loop_type = #ktdf.loop_type<parallel_loop>}
+// MNILU program_unit: DDR source (Source A), L1 dest (Source B)
+// CHECK-NEXT:       dataflow.program_unit iter_arg : %[[VAL_1:.*]] -> (%[[GET_UNIT_0]], %[[GET_UNIT_1]]) : {
+// CHECK-NEXT:         %[[DEF_IMMUTABLE_MAPPING_0:.*]] = uniform.def_immutable_mapping({{\[}}%[[GET_UNIT_0]] -> %[[GET_UNIT_11]]], {{\[}}%[[GET_UNIT_1]] -> %[[GET_UNIT_12]]]):index
+// CHECK-NEXT:         %[[QUERY_MAP_0:.*]] = uniform.query_map(map:%[[DEF_IMMUTABLE_MAPPING_0]], key:%[[VAL_1]]) : index
+// CHECK-NEXT:         %[[GET_LOGICAL_MEMORY_VIEW_0:.*]] = dataflow.get_logical_memory_view %[[GET_UNIT_10]], %[[CONSTANT_3]] {layout_map = #[[$ATTR_0]]} : index, index, memref<12x1x64x64xf16>
+// CHECK-NEXT:         %[[GET_LOGICAL_MEMORY_VIEW_1:.*]] = dataflow.get_logical_memory_view %[[QUERY_MAP_0]], %[[CONSTANT_1]] {layout_map = #[[$ATTR_0]]} : index, index, memref<12x1x64x64xf16>
+// CHECK-NEXT:         scf.for %[[VAL_2:.*]] = %[[CONSTANT_7]] to %[[CONSTANT_5]] step %[[CONSTANT_6]] {
+// CHECK-NEXT:           scf.for %[[VAL_3:.*]] = %[[CONSTANT_7]] to %[[CONSTANT_4]] step %[[CONSTANT_6]] {
+// CHECK-NEXT:             agen.composite_load_and_store src:%[[GET_LOGICAL_MEMORY_VIEW_0]]{{\[}}%[[VAL_2]], %[[CONSTANT_7]], %[[VAL_3]], %[[CONSTANT_7]]] dst:%[[GET_LOGICAL_MEMORY_VIEW_1]]{{\[}}%[[CONSTANT_7]], %[[CONSTANT_7]], %[[CONSTANT_7]], %[[CONSTANT_7]]]
+// CHECK-NEXT:              time_symbols(), load_iv(%[[VAL_4:.*]]:vector<64xf16>)
+// CHECK-NEXT:              {load_order = #[[$ATTR_1]], load_set = #[[$ATTR_7]], load_time_addr_map = #[[$ATTR_2]], store_order = #[[$ATTR_1]], store_set = #[[$ATTR_7]], store_time_addr_map = #[[$ATTR_2]], time_order = #[[$ATTR_3]], time_set = #[[$ATTR_8]]}
+// CHECK-NEXT:             {
+// CHECK-NEXT:               agen.yield
+// CHECK-NEXT:             } : memref<12x1x64x64xf16>, memref<12x1x64x64xf16>
 // CHECK-NEXT:           } {loop_type = #ktdf.loop_type<parallel_loop>}
-// CHECK-NEXT:         }
-// CHECK-NEXT:         dataflow.program_unit iter_arg : %[[VAL_5:.*]] -> (%[[GET_UNIT_2]], %[[GET_UNIT_3]]) : {
-// CHECK-NEXT:         }
-// CHECK-NEXT:         dataflow.program_unit iter_arg : %[[VAL_6:.*]] -> (%[[GET_UNIT_4]], %[[GET_UNIT_5]]) : {
-// CHECK-NEXT:         }
-// CHECK-NEXT:         dataflow.program_unit iter_arg : %[[VAL_7:.*]] -> (%[[GET_UNIT_6]], %[[GET_UNIT_7]]) : {
-// CHECK-NEXT:         }
-// CHECK-NEXT:         dataflow.program_unit iter_arg : %[[VAL_8:.*]] -> (%[[GET_UNIT_8]], %[[GET_UNIT_9]]) : {
-// CHECK-NEXT:           %[[DEF_IMMUTABLE_MAPPING_1:.*]] = uniform.def_immutable_mapping({{\[}}%[[GET_UNIT_8]] -> %[[GET_UNIT_11]]], {{\[}}%[[GET_UNIT_9]] -> %[[GET_UNIT_12]]]):index
-// CHECK-NEXT:           %[[QUERY_MAP_1:.*]] = uniform.query_map(map:%[[DEF_IMMUTABLE_MAPPING_1]], key:%[[VAL_8]]) : index
-// CHECK-NEXT:           %[[GET_LOGICAL_MEMORY_VIEW_2:.*]] = dataflow.get_logical_memory_view %[[GET_UNIT_10]], %[[CONSTANT_2]] {layout_map = #[[$ATTR_4]]} : index, index, memref<12x1x1x64x64xf16>
-// CHECK-NEXT:           %[[GET_LOGICAL_MEMORY_VIEW_3:.*]] = dataflow.get_logical_memory_view %[[QUERY_MAP_1]], %[[CONSTANT_0]] {layout_map = #[[$ATTR_4]]} : index, index, memref<12x1x1x64x64xf16>
-// CHECK-NEXT:           scf.for %[[VAL_9:.*]] = %[[CONSTANT_7]] to %[[CONSTANT_5]] step %[[CONSTANT_6]] {
-// CHECK-NEXT:             scf.for %[[VAL_10:.*]] = %[[CONSTANT_7]] to %[[CONSTANT_4]] step %[[CONSTANT_6]] {
-// CHECK-NEXT:               agen.composite_load_and_store src:%[[GET_LOGICAL_MEMORY_VIEW_3]]{{\[}}%[[CONSTANT_7]], %[[CONSTANT_7]], %[[CONSTANT_7]], %[[CONSTANT_7]], %[[CONSTANT_7]]] dst:%[[GET_LOGICAL_MEMORY_VIEW_2]]{{\[}}%[[VAL_9]], %[[CONSTANT_7]], %[[CONSTANT_7]], %[[VAL_10]], %[[CONSTANT_7]]]
-// CHECK-NEXT:                time_symbols(), load_iv(%[[VAL_11:.*]]:vector<64xf16>)
-// CHECK-NEXT:                {load_order = #[[$ATTR_5]], load_set = #[[$ATTR_9]], load_time_addr_map = #[[$ATTR_6]], store_order = #[[$ATTR_5]], store_set = #[[$ATTR_9]], store_time_addr_map = #[[$ATTR_6]], time_order = #[[$ATTR_10]], time_set = #[[$ATTR_11]]}
-// CHECK-NEXT:               {
-// CHECK-NEXT:                 agen.yield
-// CHECK-NEXT:               } : memref<12x1x1x64x64xf16>, memref<12x1x1x64x64xf16>
-// CHECK-NEXT:             } {loop_type = #ktdf.loop_type<parallel_loop>}
-// CHECK-NEXT:           } {loop_type = #ktdf.loop_type<parallel_loop>}
-// CHECK-NEXT:         }
+// CHECK-NEXT:         } {loop_type = #ktdf.loop_type<parallel_loop>}
 // CHECK-NEXT:       }
-// CHECK-NEXT:       dataflow.program_unit iter_arg : %[[VAL_12:.*]] -> (%[[GET_UNIT_2]], %[[GET_UNIT_3]]) : {
-// CHECK-NEXT:         dataflow.program_unit iter_arg : %[[VAL_13:.*]] -> (%[[GET_UNIT_0]], %[[GET_UNIT_1]]) : {
-// CHECK-NEXT:           %[[DEF_IMMUTABLE_MAPPING_2:.*]] = uniform.def_immutable_mapping({{\[}}%[[GET_UNIT_0]] -> %[[GET_UNIT_11]]], {{\[}}%[[GET_UNIT_1]] -> %[[GET_UNIT_12]]]):index
-// CHECK-NEXT:           %[[QUERY_MAP_2:.*]] = uniform.query_map(map:%[[DEF_IMMUTABLE_MAPPING_2]], key:%[[VAL_13]]) : index
-// CHECK-NEXT:           %[[GET_LOGICAL_MEMORY_VIEW_4:.*]] = dataflow.get_logical_memory_view %[[GET_UNIT_10]], %[[CONSTANT_3]] {layout_map = #[[$ATTR_0]]} : index, index, memref<12x1x64x64xf16>
-// CHECK-NEXT:           %[[GET_LOGICAL_MEMORY_VIEW_5:.*]] = dataflow.get_logical_memory_view %[[QUERY_MAP_2]], %[[CONSTANT_1]] {layout_map = #[[$ATTR_0]]} : index, index, memref<12x1x64x64xf16>
-// CHECK-NEXT:           scf.for %[[VAL_14:.*]] = %[[CONSTANT_7]] to %[[CONSTANT_5]] step %[[CONSTANT_6]] {
-// CHECK-NEXT:             scf.for %[[VAL_15:.*]] = %[[CONSTANT_7]] to %[[CONSTANT_4]] step %[[CONSTANT_6]] {
-// CHECK-NEXT:               agen.composite_load_and_store src:%[[GET_LOGICAL_MEMORY_VIEW_4]]{{\[}}%[[VAL_14]], %[[CONSTANT_7]], %[[VAL_15]], %[[CONSTANT_7]]] dst:%[[GET_LOGICAL_MEMORY_VIEW_5]]{{\[}}%[[CONSTANT_7]], %[[CONSTANT_7]], %[[CONSTANT_7]], %[[CONSTANT_7]]]
-// CHECK-NEXT:                time_symbols(), load_iv(%[[VAL_16:.*]]:vector<64xf16>)
-// CHECK-NEXT:                {load_order = #[[$ATTR_1]], load_set = #[[$ATTR_7]], load_time_addr_map = #[[$ATTR_2]], store_order = #[[$ATTR_1]], store_set = #[[$ATTR_7]], store_time_addr_map = #[[$ATTR_2]], time_order = #[[$ATTR_3]], time_set = #[[$ATTR_8]]}
-// CHECK-NEXT:               {
-// CHECK-NEXT:                 agen.yield
-// CHECK-NEXT:               } : memref<12x1x64x64xf16>, memref<12x1x64x64xf16>
-// CHECK-NEXT:             } {loop_type = #ktdf.loop_type<parallel_loop>}
+// MNISU program_unit: L1 source (Source B), DDR dest (Source A)
+// CHECK-NEXT:       dataflow.program_unit iter_arg : %[[VAL_8:.*]] -> (%[[GET_UNIT_8]], %[[GET_UNIT_9]]) : {
+// CHECK-NEXT:         %[[DEF_IMMUTABLE_MAPPING_1:.*]] = uniform.def_immutable_mapping({{\[}}%[[GET_UNIT_8]] -> %[[GET_UNIT_11]]], {{\[}}%[[GET_UNIT_9]] -> %[[GET_UNIT_12]]]):index
+// CHECK-NEXT:         %[[QUERY_MAP_1:.*]] = uniform.query_map(map:%[[DEF_IMMUTABLE_MAPPING_1]], key:%[[VAL_8]]) : index
+// CHECK-NEXT:         %[[GET_LOGICAL_MEMORY_VIEW_2:.*]] = dataflow.get_logical_memory_view %[[GET_UNIT_10]], %[[CONSTANT_2]] {layout_map = #[[$ATTR_4]]} : index, index, memref<12x1x1x64x64xf16>
+// CHECK-NEXT:         %[[GET_LOGICAL_MEMORY_VIEW_3:.*]] = dataflow.get_logical_memory_view %[[QUERY_MAP_1]], %[[CONSTANT_0]] {layout_map = #[[$ATTR_4]]} : index, index, memref<12x1x1x64x64xf16>
+// CHECK-NEXT:         scf.for %[[VAL_9:.*]] = %[[CONSTANT_7]] to %[[CONSTANT_5]] step %[[CONSTANT_6]] {
+// CHECK-NEXT:           scf.for %[[VAL_10:.*]] = %[[CONSTANT_7]] to %[[CONSTANT_4]] step %[[CONSTANT_6]] {
+// CHECK-NEXT:             agen.composite_load_and_store src:%[[GET_LOGICAL_MEMORY_VIEW_3]]{{\[}}%[[CONSTANT_7]], %[[CONSTANT_7]], %[[CONSTANT_7]], %[[CONSTANT_7]], %[[CONSTANT_7]]] dst:%[[GET_LOGICAL_MEMORY_VIEW_2]]{{\[}}%[[VAL_9]], %[[CONSTANT_7]], %[[CONSTANT_7]], %[[VAL_10]], %[[CONSTANT_7]]]
+// CHECK-NEXT:              time_symbols(), load_iv(%[[VAL_11:.*]]:vector<64xf16>)
+// CHECK-NEXT:              {load_order = #[[$ATTR_5]], load_set = #[[$ATTR_9]], load_time_addr_map = #[[$ATTR_6]], store_order = #[[$ATTR_5]], store_set = #[[$ATTR_9]], store_time_addr_map = #[[$ATTR_6]], time_order = #[[$ATTR_10]], time_set = #[[$ATTR_11]]}
+// CHECK-NEXT:             {
+// CHECK-NEXT:               agen.yield
+// CHECK-NEXT:             } : memref<12x1x1x64x64xf16>, memref<12x1x1x64x64xf16>
 // CHECK-NEXT:           } {loop_type = #ktdf.loop_type<parallel_loop>}
-// CHECK-NEXT:         }
-// CHECK-NEXT:         dataflow.program_unit iter_arg : %[[VAL_17:.*]] -> (%[[GET_UNIT_2]], %[[GET_UNIT_3]]) : {
-// CHECK-NEXT:         }
-// CHECK-NEXT:         dataflow.program_unit iter_arg : %[[VAL_18:.*]] -> (%[[GET_UNIT_4]], %[[GET_UNIT_5]]) : {
-// CHECK-NEXT:         }
-// CHECK-NEXT:         dataflow.program_unit iter_arg : %[[VAL_19:.*]] -> (%[[GET_UNIT_6]], %[[GET_UNIT_7]]) : {
-// CHECK-NEXT:         }
-// CHECK-NEXT:         dataflow.program_unit iter_arg : %[[VAL_20:.*]] -> (%[[GET_UNIT_8]], %[[GET_UNIT_9]]) : {
-// CHECK-NEXT:           %[[DEF_IMMUTABLE_MAPPING_3:.*]] = uniform.def_immutable_mapping({{\[}}%[[GET_UNIT_8]] -> %[[GET_UNIT_11]]], {{\[}}%[[GET_UNIT_9]] -> %[[GET_UNIT_12]]]):index
-// CHECK-NEXT:           %[[QUERY_MAP_3:.*]] = uniform.query_map(map:%[[DEF_IMMUTABLE_MAPPING_3]], key:%[[VAL_20]]) : index
-// CHECK-NEXT:           %[[GET_LOGICAL_MEMORY_VIEW_6:.*]] = dataflow.get_logical_memory_view %[[GET_UNIT_10]], %[[CONSTANT_2]] {layout_map = #[[$ATTR_4]]} : index, index, memref<12x1x1x64x64xf16>
-// CHECK-NEXT:           %[[GET_LOGICAL_MEMORY_VIEW_7:.*]] = dataflow.get_logical_memory_view %[[QUERY_MAP_3]], %[[CONSTANT_0]] {layout_map = #[[$ATTR_4]]} : index, index, memref<12x1x1x64x64xf16>
-// CHECK-NEXT:           scf.for %[[VAL_21:.*]] = %[[CONSTANT_7]] to %[[CONSTANT_5]] step %[[CONSTANT_6]] {
-// CHECK-NEXT:             scf.for %[[VAL_22:.*]] = %[[CONSTANT_7]] to %[[CONSTANT_4]] step %[[CONSTANT_6]] {
-// CHECK-NEXT:               agen.composite_load_and_store src:%[[GET_LOGICAL_MEMORY_VIEW_7]]{{\[}}%[[CONSTANT_7]], %[[CONSTANT_7]], %[[CONSTANT_7]], %[[CONSTANT_7]], %[[CONSTANT_7]]] dst:%[[GET_LOGICAL_MEMORY_VIEW_6]]{{\[}}%[[VAL_21]], %[[CONSTANT_7]], %[[CONSTANT_7]], %[[VAL_22]], %[[CONSTANT_7]]]
-// CHECK-NEXT:                time_symbols(), load_iv(%[[VAL_23:.*]]:vector<64xf16>)
-// CHECK-NEXT:                {load_order = #[[$ATTR_5]], load_set = #[[$ATTR_9]], load_time_addr_map = #[[$ATTR_6]], store_order = #[[$ATTR_5]], store_set = #[[$ATTR_9]], store_time_addr_map = #[[$ATTR_6]], time_order = #[[$ATTR_10]], time_set = #[[$ATTR_11]]}
-// CHECK-NEXT:               {
-// CHECK-NEXT:                 agen.yield
-// CHECK-NEXT:               } : memref<12x1x1x64x64xf16>, memref<12x1x1x64x64xf16>
-// CHECK-NEXT:             } {loop_type = #ktdf.loop_type<parallel_loop>}
-// CHECK-NEXT:           } {loop_type = #ktdf.loop_type<parallel_loop>}
-// CHECK-NEXT:         }
+// CHECK-NEXT:         } {loop_type = #ktdf.loop_type<parallel_loop>}
 // CHECK-NEXT:       }
-// CHECK-NEXT:       dataflow.program_unit iter_arg : %[[VAL_24:.*]] -> (%[[GET_UNIT_4]], %[[GET_UNIT_5]]) : {
-// CHECK-NEXT:         dataflow.program_unit iter_arg : %[[VAL_25:.*]] -> (%[[GET_UNIT_0]], %[[GET_UNIT_1]]) : {
-// CHECK-NEXT:           %[[DEF_IMMUTABLE_MAPPING_4:.*]] = uniform.def_immutable_mapping({{\[}}%[[GET_UNIT_0]] -> %[[GET_UNIT_11]]], {{\[}}%[[GET_UNIT_1]] -> %[[GET_UNIT_12]]]):index
-// CHECK-NEXT:           %[[QUERY_MAP_4:.*]] = uniform.query_map(map:%[[DEF_IMMUTABLE_MAPPING_4]], key:%[[VAL_25]]) : index
-// CHECK-NEXT:           %[[GET_LOGICAL_MEMORY_VIEW_8:.*]] = dataflow.get_logical_memory_view %[[GET_UNIT_10]], %[[CONSTANT_3]] {layout_map = #[[$ATTR_0]]} : index, index, memref<12x1x64x64xf16>
-// CHECK-NEXT:           %[[GET_LOGICAL_MEMORY_VIEW_9:.*]] = dataflow.get_logical_memory_view %[[QUERY_MAP_4]], %[[CONSTANT_1]] {layout_map = #[[$ATTR_0]]} : index, index, memref<12x1x64x64xf16>
-// CHECK-NEXT:           scf.for %[[VAL_26:.*]] = %[[CONSTANT_7]] to %[[CONSTANT_5]] step %[[CONSTANT_6]] {
-// CHECK-NEXT:             scf.for %[[VAL_27:.*]] = %[[CONSTANT_7]] to %[[CONSTANT_4]] step %[[CONSTANT_6]] {
-// CHECK-NEXT:               agen.composite_load_and_store src:%[[GET_LOGICAL_MEMORY_VIEW_8]]{{\[}}%[[VAL_26]], %[[CONSTANT_7]], %[[VAL_27]], %[[CONSTANT_7]]] dst:%[[GET_LOGICAL_MEMORY_VIEW_9]]{{\[}}%[[CONSTANT_7]], %[[CONSTANT_7]], %[[CONSTANT_7]], %[[CONSTANT_7]]]
-// CHECK-NEXT:                time_symbols(), load_iv(%[[VAL_28:.*]]:vector<64xf16>)
-// CHECK-NEXT:                {load_order = #[[$ATTR_1]], load_set = #[[$ATTR_7]], load_time_addr_map = #[[$ATTR_2]], store_order = #[[$ATTR_1]], store_set = #[[$ATTR_7]], store_time_addr_map = #[[$ATTR_2]], time_order = #[[$ATTR_3]], time_set = #[[$ATTR_8]]}
-// CHECK-NEXT:               {
-// CHECK-NEXT:                 agen.yield
-// CHECK-NEXT:               } : memref<12x1x64x64xf16>, memref<12x1x64x64xf16>
-// CHECK-NEXT:             } {loop_type = #ktdf.loop_type<parallel_loop>}
-// CHECK-NEXT:           } {loop_type = #ktdf.loop_type<parallel_loop>}
-// CHECK-NEXT:         }
-// CHECK-NEXT:         dataflow.program_unit iter_arg : %[[VAL_29:.*]] -> (%[[GET_UNIT_2]], %[[GET_UNIT_3]]) : {
-// CHECK-NEXT:         }
-// CHECK-NEXT:         dataflow.program_unit iter_arg : %[[VAL_30:.*]] -> (%[[GET_UNIT_4]], %[[GET_UNIT_5]]) : {
-// CHECK-NEXT:         }
-// CHECK-NEXT:         dataflow.program_unit iter_arg : %[[VAL_31:.*]] -> (%[[GET_UNIT_6]], %[[GET_UNIT_7]]) : {
-// CHECK-NEXT:         }
-// CHECK-NEXT:         dataflow.program_unit iter_arg : %[[VAL_32:.*]] -> (%[[GET_UNIT_8]], %[[GET_UNIT_9]]) : {
-// CHECK-NEXT:           %[[DEF_IMMUTABLE_MAPPING_5:.*]] = uniform.def_immutable_mapping({{\[}}%[[GET_UNIT_8]] -> %[[GET_UNIT_11]]], {{\[}}%[[GET_UNIT_9]] -> %[[GET_UNIT_12]]]):index
-// CHECK-NEXT:           %[[QUERY_MAP_5:.*]] = uniform.query_map(map:%[[DEF_IMMUTABLE_MAPPING_5]], key:%[[VAL_32]]) : index
-// CHECK-NEXT:           %[[GET_LOGICAL_MEMORY_VIEW_10:.*]] = dataflow.get_logical_memory_view %[[GET_UNIT_10]], %[[CONSTANT_2]] {layout_map = #[[$ATTR_4]]} : index, index, memref<12x1x1x64x64xf16>
-// CHECK-NEXT:           %[[GET_LOGICAL_MEMORY_VIEW_11:.*]] = dataflow.get_logical_memory_view %[[QUERY_MAP_5]], %[[CONSTANT_0]] {layout_map = #[[$ATTR_4]]} : index, index, memref<12x1x1x64x64xf16>
-// CHECK-NEXT:           scf.for %[[VAL_33:.*]] = %[[CONSTANT_7]] to %[[CONSTANT_5]] step %[[CONSTANT_6]] {
-// CHECK-NEXT:             scf.for %[[VAL_34:.*]] = %[[CONSTANT_7]] to %[[CONSTANT_4]] step %[[CONSTANT_6]] {
-// CHECK-NEXT:               agen.composite_load_and_store src:%[[GET_LOGICAL_MEMORY_VIEW_11]]{{\[}}%[[CONSTANT_7]], %[[CONSTANT_7]], %[[CONSTANT_7]], %[[CONSTANT_7]], %[[CONSTANT_7]]] dst:%[[GET_LOGICAL_MEMORY_VIEW_10]]{{\[}}%[[VAL_33]], %[[CONSTANT_7]], %[[CONSTANT_7]], %[[VAL_34]], %[[CONSTANT_7]]]
-// CHECK-NEXT:                time_symbols(), load_iv(%[[VAL_35:.*]]:vector<64xf16>)
-// CHECK-NEXT:                {load_order = #[[$ATTR_5]], load_set = #[[$ATTR_9]], load_time_addr_map = #[[$ATTR_6]], store_order = #[[$ATTR_5]], store_set = #[[$ATTR_9]], store_time_addr_map = #[[$ATTR_6]], time_order = #[[$ATTR_10]], time_set = #[[$ATTR_11]]}
-// CHECK-NEXT:               {
-// CHECK-NEXT:                 agen.yield
-// CHECK-NEXT:               } : memref<12x1x1x64x64xf16>, memref<12x1x1x64x64xf16>
-// CHECK-NEXT:             } {loop_type = #ktdf.loop_type<parallel_loop>}
-// CHECK-NEXT:           } {loop_type = #ktdf.loop_type<parallel_loop>}
-// CHECK-NEXT:         }
+// The units with nothing to run get empty program_units.
+// CHECK-NEXT:       dataflow.program_unit iter_arg : %[[VAL_5:.*]] -> (%[[GET_UNIT_2]], %[[GET_UNIT_3]]) : {
 // CHECK-NEXT:       }
-// CHECK-NEXT:       dataflow.program_unit iter_arg : %[[VAL_36:.*]] -> (%[[GET_UNIT_6]], %[[GET_UNIT_7]]) : {
-// CHECK-NEXT:         dataflow.program_unit iter_arg : %[[VAL_37:.*]] -> (%[[GET_UNIT_0]], %[[GET_UNIT_1]]) : {
-// CHECK-NEXT:           %[[DEF_IMMUTABLE_MAPPING_6:.*]] = uniform.def_immutable_mapping({{\[}}%[[GET_UNIT_0]] -> %[[GET_UNIT_11]]], {{\[}}%[[GET_UNIT_1]] -> %[[GET_UNIT_12]]]):index
-// CHECK-NEXT:           %[[QUERY_MAP_6:.*]] = uniform.query_map(map:%[[DEF_IMMUTABLE_MAPPING_6]], key:%[[VAL_37]]) : index
-// CHECK-NEXT:           %[[GET_LOGICAL_MEMORY_VIEW_12:.*]] = dataflow.get_logical_memory_view %[[GET_UNIT_10]], %[[CONSTANT_3]] {layout_map = #[[$ATTR_0]]} : index, index, memref<12x1x64x64xf16>
-// CHECK-NEXT:           %[[GET_LOGICAL_MEMORY_VIEW_13:.*]] = dataflow.get_logical_memory_view %[[QUERY_MAP_6]], %[[CONSTANT_1]] {layout_map = #[[$ATTR_0]]} : index, index, memref<12x1x64x64xf16>
-// CHECK-NEXT:           scf.for %[[VAL_38:.*]] = %[[CONSTANT_7]] to %[[CONSTANT_5]] step %[[CONSTANT_6]] {
-// CHECK-NEXT:             scf.for %[[VAL_39:.*]] = %[[CONSTANT_7]] to %[[CONSTANT_4]] step %[[CONSTANT_6]] {
-// CHECK-NEXT:               agen.composite_load_and_store src:%[[GET_LOGICAL_MEMORY_VIEW_12]]{{\[}}%[[VAL_38]], %[[CONSTANT_7]], %[[VAL_39]], %[[CONSTANT_7]]] dst:%[[GET_LOGICAL_MEMORY_VIEW_13]]{{\[}}%[[CONSTANT_7]], %[[CONSTANT_7]], %[[CONSTANT_7]], %[[CONSTANT_7]]]
-// CHECK-NEXT:                time_symbols(), load_iv(%[[VAL_40:.*]]:vector<64xf16>)
-// CHECK-NEXT:                {load_order = #[[$ATTR_1]], load_set = #[[$ATTR_7]], load_time_addr_map = #[[$ATTR_2]], store_order = #[[$ATTR_1]], store_set = #[[$ATTR_7]], store_time_addr_map = #[[$ATTR_2]], time_order = #[[$ATTR_3]], time_set = #[[$ATTR_8]]}
-// CHECK-NEXT:               {
-// CHECK-NEXT:                 agen.yield
-// CHECK-NEXT:               } : memref<12x1x64x64xf16>, memref<12x1x64x64xf16>
-// CHECK-NEXT:             } {loop_type = #ktdf.loop_type<parallel_loop>}
-// CHECK-NEXT:           } {loop_type = #ktdf.loop_type<parallel_loop>}
-// CHECK-NEXT:         }
-// CHECK-NEXT:         dataflow.program_unit iter_arg : %[[VAL_41:.*]] -> (%[[GET_UNIT_2]], %[[GET_UNIT_3]]) : {
-// CHECK-NEXT:         }
-// CHECK-NEXT:         dataflow.program_unit iter_arg : %[[VAL_42:.*]] -> (%[[GET_UNIT_4]], %[[GET_UNIT_5]]) : {
-// CHECK-NEXT:         }
-// CHECK-NEXT:         dataflow.program_unit iter_arg : %[[VAL_43:.*]] -> (%[[GET_UNIT_6]], %[[GET_UNIT_7]]) : {
-// CHECK-NEXT:         }
-// CHECK-NEXT:         dataflow.program_unit iter_arg : %[[VAL_44:.*]] -> (%[[GET_UNIT_8]], %[[GET_UNIT_9]]) : {
-// CHECK-NEXT:           %[[DEF_IMMUTABLE_MAPPING_7:.*]] = uniform.def_immutable_mapping({{\[}}%[[GET_UNIT_8]] -> %[[GET_UNIT_11]]], {{\[}}%[[GET_UNIT_9]] -> %[[GET_UNIT_12]]]):index
-// CHECK-NEXT:           %[[QUERY_MAP_7:.*]] = uniform.query_map(map:%[[DEF_IMMUTABLE_MAPPING_7]], key:%[[VAL_44]]) : index
-// CHECK-NEXT:           %[[GET_LOGICAL_MEMORY_VIEW_14:.*]] = dataflow.get_logical_memory_view %[[GET_UNIT_10]], %[[CONSTANT_2]] {layout_map = #[[$ATTR_4]]} : index, index, memref<12x1x1x64x64xf16>
-// CHECK-NEXT:           %[[GET_LOGICAL_MEMORY_VIEW_15:.*]] = dataflow.get_logical_memory_view %[[QUERY_MAP_7]], %[[CONSTANT_0]] {layout_map = #[[$ATTR_4]]} : index, index, memref<12x1x1x64x64xf16>
-// CHECK-NEXT:           scf.for %[[VAL_45:.*]] = %[[CONSTANT_7]] to %[[CONSTANT_5]] step %[[CONSTANT_6]] {
-// CHECK-NEXT:             scf.for %[[VAL_46:.*]] = %[[CONSTANT_7]] to %[[CONSTANT_4]] step %[[CONSTANT_6]] {
-// CHECK-NEXT:               agen.composite_load_and_store src:%[[GET_LOGICAL_MEMORY_VIEW_15]]{{\[}}%[[CONSTANT_7]], %[[CONSTANT_7]], %[[CONSTANT_7]], %[[CONSTANT_7]], %[[CONSTANT_7]]] dst:%[[GET_LOGICAL_MEMORY_VIEW_14]]{{\[}}%[[VAL_45]], %[[CONSTANT_7]], %[[CONSTANT_7]], %[[VAL_46]], %[[CONSTANT_7]]]
-// CHECK-NEXT:                time_symbols(), load_iv(%[[VAL_47:.*]]:vector<64xf16>)
-// CHECK-NEXT:                {load_order = #[[$ATTR_5]], load_set = #[[$ATTR_9]], load_time_addr_map = #[[$ATTR_6]], store_order = #[[$ATTR_5]], store_set = #[[$ATTR_9]], store_time_addr_map = #[[$ATTR_6]], time_order = #[[$ATTR_10]], time_set = #[[$ATTR_11]]}
-// CHECK-NEXT:               {
-// CHECK-NEXT:                 agen.yield
-// CHECK-NEXT:               } : memref<12x1x1x64x64xf16>, memref<12x1x1x64x64xf16>
-// CHECK-NEXT:             } {loop_type = #ktdf.loop_type<parallel_loop>}
-// CHECK-NEXT:           } {loop_type = #ktdf.loop_type<parallel_loop>}
-// CHECK-NEXT:         }
+// CHECK-NEXT:       dataflow.program_unit iter_arg : %[[VAL_6:.*]] -> (%[[GET_UNIT_4]], %[[GET_UNIT_5]]) : {
 // CHECK-NEXT:       }
-// CHECK-NEXT:       dataflow.program_unit iter_arg : %[[VAL_48:.*]] -> (%[[GET_UNIT_8]], %[[GET_UNIT_9]]) : {
-// CHECK-NEXT:         dataflow.program_unit iter_arg : %[[VAL_49:.*]] -> (%[[GET_UNIT_0]], %[[GET_UNIT_1]]) : {
-// CHECK-NEXT:           %[[DEF_IMMUTABLE_MAPPING_8:.*]] = uniform.def_immutable_mapping({{\[}}%[[GET_UNIT_0]] -> %[[GET_UNIT_11]]], {{\[}}%[[GET_UNIT_1]] -> %[[GET_UNIT_12]]]):index
-// CHECK-NEXT:           %[[QUERY_MAP_8:.*]] = uniform.query_map(map:%[[DEF_IMMUTABLE_MAPPING_8]], key:%[[VAL_49]]) : index
-// CHECK-NEXT:           %[[GET_LOGICAL_MEMORY_VIEW_16:.*]] = dataflow.get_logical_memory_view %[[GET_UNIT_10]], %[[CONSTANT_3]] {layout_map = #[[$ATTR_0]]} : index, index, memref<12x1x64x64xf16>
-// CHECK-NEXT:           %[[GET_LOGICAL_MEMORY_VIEW_17:.*]] = dataflow.get_logical_memory_view %[[QUERY_MAP_8]], %[[CONSTANT_1]] {layout_map = #[[$ATTR_0]]} : index, index, memref<12x1x64x64xf16>
-// CHECK-NEXT:           scf.for %[[VAL_50:.*]] = %[[CONSTANT_7]] to %[[CONSTANT_5]] step %[[CONSTANT_6]] {
-// CHECK-NEXT:             scf.for %[[VAL_51:.*]] = %[[CONSTANT_7]] to %[[CONSTANT_4]] step %[[CONSTANT_6]] {
-// CHECK-NEXT:               agen.composite_load_and_store src:%[[GET_LOGICAL_MEMORY_VIEW_16]]{{\[}}%[[VAL_50]], %[[CONSTANT_7]], %[[VAL_51]], %[[CONSTANT_7]]] dst:%[[GET_LOGICAL_MEMORY_VIEW_17]]{{\[}}%[[CONSTANT_7]], %[[CONSTANT_7]], %[[CONSTANT_7]], %[[CONSTANT_7]]]
-// CHECK-NEXT:                time_symbols(), load_iv(%[[VAL_52:.*]]:vector<64xf16>)
-// CHECK-NEXT:                {load_order = #[[$ATTR_1]], load_set = #[[$ATTR_7]], load_time_addr_map = #[[$ATTR_2]], store_order = #[[$ATTR_1]], store_set = #[[$ATTR_7]], store_time_addr_map = #[[$ATTR_2]], time_order = #[[$ATTR_3]], time_set = #[[$ATTR_8]]}
-// CHECK-NEXT:               {
-// CHECK-NEXT:                 agen.yield
-// CHECK-NEXT:               } : memref<12x1x64x64xf16>, memref<12x1x64x64xf16>
-// CHECK-NEXT:             } {loop_type = #ktdf.loop_type<parallel_loop>}
-// CHECK-NEXT:           } {loop_type = #ktdf.loop_type<parallel_loop>}
-// CHECK-NEXT:         }
-// CHECK-NEXT:         dataflow.program_unit iter_arg : %[[VAL_53:.*]] -> (%[[GET_UNIT_2]], %[[GET_UNIT_3]]) : {
-// CHECK-NEXT:         }
-// CHECK-NEXT:         dataflow.program_unit iter_arg : %[[VAL_54:.*]] -> (%[[GET_UNIT_4]], %[[GET_UNIT_5]]) : {
-// CHECK-NEXT:         }
-// CHECK-NEXT:         dataflow.program_unit iter_arg : %[[VAL_55:.*]] -> (%[[GET_UNIT_6]], %[[GET_UNIT_7]]) : {
-// CHECK-NEXT:         }
-// CHECK-NEXT:         dataflow.program_unit iter_arg : %[[VAL_56:.*]] -> (%[[GET_UNIT_8]], %[[GET_UNIT_9]]) : {
-// CHECK-NEXT:           %[[DEF_IMMUTABLE_MAPPING_9:.*]] = uniform.def_immutable_mapping({{\[}}%[[GET_UNIT_8]] -> %[[GET_UNIT_11]]], {{\[}}%[[GET_UNIT_9]] -> %[[GET_UNIT_12]]]):index
-// CHECK-NEXT:           %[[QUERY_MAP_9:.*]] = uniform.query_map(map:%[[DEF_IMMUTABLE_MAPPING_9]], key:%[[VAL_56]]) : index
-// CHECK-NEXT:           %[[GET_LOGICAL_MEMORY_VIEW_18:.*]] = dataflow.get_logical_memory_view %[[GET_UNIT_10]], %[[CONSTANT_2]] {layout_map = #[[$ATTR_4]]} : index, index, memref<12x1x1x64x64xf16>
-// CHECK-NEXT:           %[[GET_LOGICAL_MEMORY_VIEW_19:.*]] = dataflow.get_logical_memory_view %[[QUERY_MAP_9]], %[[CONSTANT_0]] {layout_map = #[[$ATTR_4]]} : index, index, memref<12x1x1x64x64xf16>
-// CHECK-NEXT:           scf.for %[[VAL_57:.*]] = %[[CONSTANT_7]] to %[[CONSTANT_5]] step %[[CONSTANT_6]] {
-// CHECK-NEXT:             scf.for %[[VAL_58:.*]] = %[[CONSTANT_7]] to %[[CONSTANT_4]] step %[[CONSTANT_6]] {
-// CHECK-NEXT:               agen.composite_load_and_store src:%[[GET_LOGICAL_MEMORY_VIEW_19]]{{\[}}%[[CONSTANT_7]], %[[CONSTANT_7]], %[[CONSTANT_7]], %[[CONSTANT_7]], %[[CONSTANT_7]]] dst:%[[GET_LOGICAL_MEMORY_VIEW_18]]{{\[}}%[[VAL_57]], %[[CONSTANT_7]], %[[CONSTANT_7]], %[[VAL_58]], %[[CONSTANT_7]]]
-// CHECK-NEXT:                time_symbols(), load_iv(%[[VAL_59:.*]]:vector<64xf16>)
-// CHECK-NEXT:                {load_order = #[[$ATTR_5]], load_set = #[[$ATTR_9]], load_time_addr_map = #[[$ATTR_6]], store_order = #[[$ATTR_5]], store_set = #[[$ATTR_9]], store_time_addr_map = #[[$ATTR_6]], time_order = #[[$ATTR_10]], time_set = #[[$ATTR_11]]}
-// CHECK-NEXT:               {
-// CHECK-NEXT:                 agen.yield
-// CHECK-NEXT:               } : memref<12x1x1x64x64xf16>, memref<12x1x1x64x64xf16>
-// CHECK-NEXT:             } {loop_type = #ktdf.loop_type<parallel_loop>}
-// CHECK-NEXT:           } {loop_type = #ktdf.loop_type<parallel_loop>}
-// CHECK-NEXT:         }
+// CHECK-NEXT:       dataflow.program_unit iter_arg : %[[VAL_7:.*]] -> (%[[GET_UNIT_6]], %[[GET_UNIT_7]]) : {
 // CHECK-NEXT:       }
 // CHECK-NEXT:       return
 // CHECK-NEXT:     }
 // CHECK-NEXT:   }
-
-
-
-// This script is intended to make adding checks to a test case quick and easy.
-// It is *not* authoritative about what constitutes a good test. After using the
-// script, be sure to review and refine the generated checks. For example,
-// For comprehensive guidelines, see:
-//   * https://mlir.llvm.org/getting_started/TestingGuide/
-
-
-
-
 
 
 //
@@ -281,12 +110,6 @@
 //   - Each program_unit gets its own uniform map + query for L1
 //   - DDR used directly (no uniform map) in both units
 //   - Source A and B lowered correctly in both units
-
-// Func-level memory units — DDR once, L1 per core
-
-// MNILU program_unit: DDR source (Source A), L1 dest (Source B)
-
-// MNISU program_unit: L1 source (Source B), DDR dest (Source A)
 
 #set = affine_set<(d0, d1, d2, d3) : (d0 >= 0, -d0 + 11 >= 0, d1 >= 0, -d1 >= 0, d2 >= 0, -d2 + 63 >= 0, d3 >= 0, -d3 + 63 >= 0)>
 #set2 = affine_set<(d0, d1, d2, d3, d4) : (d0 >= 0, -d0 + 11 >= 0, d1 >= 0, -d1 >= 0, d2 >= 0, -d2 >= 0, d3 >= 0, -d3 + 63 >= 0, d4 >= 0, -d4 + 63 >= 0)>
@@ -320,40 +143,52 @@ module {
       %c128 = arith.constant 128 : index
       %c196736 = arith.constant 196736 : index
 
-      // MNILU: DDR -> L1
-      dataflow.program_unit iter_arg : %arg0 -> (%0, %1) : {
-        %10 = ktdp.construct_memory_view %c64000, sizes: [12, 1, 64, 64], strides: [4096, 4096, 64, 1] {coordinate_set = #set, memory_space = #ktdp.memory_space<global>} : memref<12x1x64x64xf16>
-        %msc = memref.memory_space_cast %10 : memref<12x1x64x64xf16> to memref<12x1x64x64xf16, "DDR">
-        %rc = memref.reinterpret_cast %msc to offset: [0], sizes: [12, 1, 64, 64], strides: [4096, 4096, 64, 1] : memref<12x1x64x64xf16, "DDR"> to memref<12x1x64x64xf16, strided<[4096, 4096, 64, 1]>, "DDR">
-        %cast = memref.cast %rc : memref<12x1x64x64xf16, strided<[4096, 4096, 64, 1]>, "DDR"> to memref<12x1x64x64xf16, strided<[4096, 4096, 64, 1], offset: ?>, "DDR">
-        %l1_dst = builtin.unrealized_conversion_cast %c128 : index to memref<12x1x64x64xf16, "L1">
-        scf.for %arg1 = %c0 to %c12 step %c1 {
-          scf.for %arg2 = %c0 to %c64 step %c1 {
-            ktdf.data_transfer from %cast[%arg1, %c0, %arg2, %c0] size [1, 1, 1, 64] to %l1_dst[%c0, %c0, %c0, %c0] size [1, 1, 1, 64] {dataflow_scheduler.access_granularity = 64 : i64} : memref<12x1x64x64xf16, strided<[4096, 4096, 64, 1], offset: ?>, "DDR">, memref<12x1x64x64xf16, "L1">
-          } {loop_type = #ktdf.loop_type<parallel_loop>}
-        } {loop_type = #ktdf.loop_type<parallel_loop>}
-        memref.dealloc %l1_dst : memref<12x1x64x64xf16, "L1">
-      }
-      dataflow.program_unit iter_arg : %arg0 -> (%2, %3) : {
-      }
-      dataflow.program_unit iter_arg : %arg0 -> (%4, %5) : {
-      }
-      dataflow.program_unit iter_arg : %arg0 -> (%6, %7) : {
-      }
+      %tile = ktdp.get_compute_tile_id : index
+      %m_mnilu = uniform.def_immutable_mapping([%c0 -> %0], [%c1 -> %1]) : index
+      %mnilu = uniform.query_map(map:%m_mnilu, key:%tile) : index
+      %m_l1lu = uniform.def_immutable_mapping([%c0 -> %2], [%c1 -> %3]) : index
+      %l1lu = uniform.query_map(map:%m_l1lu, key:%tile) : index
+      %m_sfu = uniform.def_immutable_mapping([%c0 -> %4], [%c1 -> %5]) : index
+      %sfu = uniform.query_map(map:%m_sfu, key:%tile) : index
+      %m_l1su = uniform.def_immutable_mapping([%c0 -> %6], [%c1 -> %7]) : index
+      %l1su = uniform.query_map(map:%m_l1su, key:%tile) : index
+      %m_mnisu = uniform.def_immutable_mapping([%c0 -> %8], [%c1 -> %9]) : index
+      %mnisu = uniform.query_map(map:%m_mnisu, key:%tile) : index
 
-      // MNISU: L1 -> DDR
-      dataflow.program_unit iter_arg : %arg0 -> (%8, %9) : {
-        %10 = ktdp.construct_memory_view %c113216, sizes: [12, 1, 1, 64, 64], strides: [4096, 4096, 4096, 64, 1] {coordinate_set = #set2, memory_space = #ktdp.memory_space<global>} : memref<12x1x1x64x64xf16>
-        %msc = memref.memory_space_cast %10 : memref<12x1x1x64x64xf16> to memref<12x1x1x64x64xf16, "DDR">
-        %rc = memref.reinterpret_cast %msc to offset: [0], sizes: [12, 1, 1, 64, 64], strides: [4096, 4096, 4096, 64, 1] : memref<12x1x1x64x64xf16, "DDR"> to memref<12x1x1x64x64xf16, strided<[4096, 4096, 4096, 64, 1]>, "DDR">
-        %cast = memref.cast %rc : memref<12x1x1x64x64xf16, strided<[4096, 4096, 4096, 64, 1]>, "DDR"> to memref<12x1x1x64x64xf16, strided<[4096, 4096, 4096, 64, 1], offset: ?>, "DDR">
+      // The DDR source of the MNILU transfer ...
+      %10 = ktdp.construct_memory_view %c64000, sizes: [12, 1, 64, 64], strides: [4096, 4096, 64, 1] {coordinate_set = #set, memory_space = #ktdp.memory_space<global>} : memref<12x1x64x64xf16>
+      %msc = memref.memory_space_cast %10 : memref<12x1x64x64xf16> to memref<12x1x64x64xf16, "DDR">
+      %rc = memref.reinterpret_cast %msc to offset: [0], sizes: [12, 1, 64, 64], strides: [4096, 4096, 64, 1] : memref<12x1x64x64xf16, "DDR"> to memref<12x1x64x64xf16, strided<[4096, 4096, 64, 1]>, "DDR">
+      %cast = memref.cast %rc : memref<12x1x64x64xf16, strided<[4096, 4096, 64, 1]>, "DDR"> to memref<12x1x64x64xf16, strided<[4096, 4096, 64, 1], offset: ?>, "DDR">
+      // ... and the DDR destination of the MNISU one.
+      %11 = ktdp.construct_memory_view %c113216, sizes: [12, 1, 1, 64, 64], strides: [4096, 4096, 4096, 64, 1] {coordinate_set = #set2, memory_space = #ktdp.memory_space<global>} : memref<12x1x1x64x64xf16>
+      %msc2 = memref.memory_space_cast %11 : memref<12x1x1x64x64xf16> to memref<12x1x1x64x64xf16, "DDR">
+      %rc2 = memref.reinterpret_cast %msc2 to offset: [0], sizes: [12, 1, 1, 64, 64], strides: [4096, 4096, 4096, 64, 1] : memref<12x1x1x64x64xf16, "DDR"> to memref<12x1x1x64x64xf16, strided<[4096, 4096, 4096, 64, 1]>, "DDR">
+      %cast2 = memref.cast %rc2 : memref<12x1x1x64x64xf16, strided<[4096, 4096, 4096, 64, 1]>, "DDR"> to memref<12x1x1x64x64xf16, strided<[4096, 4096, 4096, 64, 1], offset: ?>, "DDR">
+
+      ktdf_lowering.execute_on %mnilu, %l1lu, %sfu, %l1su, %mnisu {
+        %l1_dst = builtin.unrealized_conversion_cast %c128 : index to memref<12x1x64x64xf16, "L1">
         %l1_src = builtin.unrealized_conversion_cast %c196736 : index to memref<12x1x1x64x64xf16, "L1">
-        scf.for %arg1 = %c0 to %c12 step %c1 {
-          scf.for %arg2 = %c0 to %c64 step %c1 {
-            ktdf.data_transfer from %l1_src[%c0, %c0, %c0, %c0, %c0] size [12, 1, 1, 64, 64] to %cast[%arg1, %c0, %c0, %arg2, %c0] size [12, 1, 1, 64, 64] {dataflow_scheduler.access_granularity = 64 : i64} : memref<12x1x1x64x64xf16, "L1">, memref<12x1x1x64x64xf16, strided<[4096, 4096, 4096, 64, 1], offset: ?>, "DDR">
+
+        // MNILU: DDR -> L1
+        ktdf_lowering.execute_on %mnilu {
+          scf.for %arg1 = %c0 to %c12 step %c1 {
+            scf.for %arg2 = %c0 to %c64 step %c1 {
+              ktdf.data_transfer from %cast[%arg1, %c0, %arg2, %c0] size [1, 1, 1, 64] to %l1_dst[%c0, %c0, %c0, %c0] size [1, 1, 1, 64] {dataflow_scheduler.access_granularity = 64 : i64} : memref<12x1x64x64xf16, strided<[4096, 4096, 64, 1], offset: ?>, "DDR">, memref<12x1x64x64xf16, "L1">
+            } {loop_type = #ktdf.loop_type<parallel_loop>}
           } {loop_type = #ktdf.loop_type<parallel_loop>}
-        } {loop_type = #ktdf.loop_type<parallel_loop>}
-        memref.dealloc %l1_src : memref<12x1x1x64x64xf16, "L1">
+          memref.dealloc %l1_dst : memref<12x1x64x64xf16, "L1">
+        }
+
+        // MNISU: L1 -> DDR
+        ktdf_lowering.execute_on %mnisu {
+          scf.for %arg1 = %c0 to %c12 step %c1 {
+            scf.for %arg2 = %c0 to %c64 step %c1 {
+              ktdf.data_transfer from %l1_src[%c0, %c0, %c0, %c0, %c0] size [12, 1, 1, 64, 64] to %cast2[%arg1, %c0, %c0, %arg2, %c0] size [12, 1, 1, 64, 64] {dataflow_scheduler.access_granularity = 64 : i64} : memref<12x1x1x64x64xf16, "L1">, memref<12x1x1x64x64xf16, strided<[4096, 4096, 4096, 64, 1], offset: ?>, "DDR">
+            } {loop_type = #ktdf.loop_type<parallel_loop>}
+          } {loop_type = #ktdf.loop_type<parallel_loop>}
+          memref.dealloc %l1_src : memref<12x1x1x64x64xf16, "L1">
+        }
       }
       return
     }

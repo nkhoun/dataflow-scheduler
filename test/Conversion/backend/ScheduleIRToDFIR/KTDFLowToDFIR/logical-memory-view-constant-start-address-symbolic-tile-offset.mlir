@@ -91,31 +91,34 @@ module {
       %c4096 = arith.constant 4096 : index
       // Where the compiler put the tensor, rather than where the run did.
       %c64000 = arith.constant 64000 : index
-      dataflow.program_unit iter_arg : %arg0 -> (%0, %1) : {
-        // What ktdp.get_compute_tile_id has become by this point: one constant
-        // per core, chosen by the unit the program is running on.
-        %tilemap = uniform.def_immutable_mapping([%0 -> %c0], [%1 -> %c1]):index
-        %tile = uniform.query_map(map:%tilemap, key:%arg0) : index
-        // Six rows per grid element, displaced by the row the run hands in.
-        %start = arith.muli %tile, %c6 : index
-        %rows = arith.addi %start, %row : index
-        %shift = arith.muli %rows, %c4096 : index
-        %10 = ktdp.construct_memory_view %c64000, sizes: [12, 1, 64, 64], strides: [4096, 4096, 64, 1] {coordinate_set = #set, memory_space = #ktdp.memory_space<global>} : memref<12x1x64x64xf16>
-        %msc = memref.memory_space_cast %10 : memref<12x1x64x64xf16> to memref<12x1x64x64xf16, "DDR">
-        %rc = memref.reinterpret_cast %msc to offset: [%shift], sizes: [6, 1, 64, 64], strides: [4096, 4096, 64, 1] : memref<12x1x64x64xf16, "DDR"> to memref<6x1x64x64xf16, strided<[4096, 4096, 64, 1], offset: ?>, "DDR">
+      // The grid element the program is running on, and the unit each unit type
+      // runs it on.
+      %tile = ktdp.get_compute_tile_id : index
+      %m_mnilu = uniform.def_immutable_mapping([%c0 -> %0], [%c1 -> %1]) : index
+      %mnilu = uniform.query_map(map:%m_mnilu, key:%tile) : index
+      %m_l1lu = uniform.def_immutable_mapping([%c0 -> %2], [%c1 -> %3]) : index
+      %l1lu = uniform.query_map(map:%m_l1lu, key:%tile) : index
+      %m_sfu = uniform.def_immutable_mapping([%c0 -> %4], [%c1 -> %5]) : index
+      %sfu = uniform.query_map(map:%m_sfu, key:%tile) : index
+      %m_l1su = uniform.def_immutable_mapping([%c0 -> %6], [%c1 -> %7]) : index
+      %l1su = uniform.query_map(map:%m_l1su, key:%tile) : index
+      // Six rows per grid element, displaced by the row the run hands in.
+      %start = arith.muli %tile, %c6 : index
+      %rows = arith.addi %start, %row : index
+      %shift = arith.muli %rows, %c4096 : index
+      %10 = ktdp.construct_memory_view %c64000, sizes: [12, 1, 64, 64], strides: [4096, 4096, 64, 1] {coordinate_set = #set, memory_space = #ktdp.memory_space<global>} : memref<12x1x64x64xf16>
+      %msc = memref.memory_space_cast %10 : memref<12x1x64x64xf16> to memref<12x1x64x64xf16, "DDR">
+      %rc = memref.reinterpret_cast %msc to offset: [%shift], sizes: [6, 1, 64, 64], strides: [4096, 4096, 64, 1] : memref<12x1x64x64xf16, "DDR"> to memref<6x1x64x64xf16, strided<[4096, 4096, 64, 1], offset: ?>, "DDR">
+      ktdf_lowering.execute_on %mnilu, %l1lu, %sfu, %l1su {
         %l1 = builtin.unrealized_conversion_cast %c128 : index to memref<6x1x64x64xf16, "L1">
-        scf.for %arg1 = %c0 to %c12 step %c1 {
-          scf.for %arg2 = %c0 to %c64 step %c1 {
-            ktdf.data_transfer from %rc[%arg1, %c0, %arg2, %c0] size [1, 1, 1, 64] to %l1[%c0, %c0, %c0, %c0] size [1, 1, 1, 64] {dataflow_scheduler.access_granularity = 64 : i64} : memref<6x1x64x64xf16, strided<[4096, 4096, 64, 1], offset: ?>, "DDR">, memref<6x1x64x64xf16, "L1">
+        ktdf_lowering.execute_on %mnilu {
+          scf.for %arg1 = %c0 to %c12 step %c1 {
+            scf.for %arg2 = %c0 to %c64 step %c1 {
+              ktdf.data_transfer from %rc[%arg1, %c0, %arg2, %c0] size [1, 1, 1, 64] to %l1[%c0, %c0, %c0, %c0] size [1, 1, 1, 64] {dataflow_scheduler.access_granularity = 64 : i64} : memref<6x1x64x64xf16, strided<[4096, 4096, 64, 1], offset: ?>, "DDR">, memref<6x1x64x64xf16, "L1">
+            } {loop_type = #ktdf.loop_type<parallel_loop>}
           } {loop_type = #ktdf.loop_type<parallel_loop>}
-        } {loop_type = #ktdf.loop_type<parallel_loop>}
-        memref.dealloc %l1 : memref<6x1x64x64xf16, "L1">
-      }
-      dataflow.program_unit iter_arg : %arg0 -> (%2, %3) : {
-      }
-      dataflow.program_unit iter_arg : %arg0 -> (%4, %5) : {
-      }
-      dataflow.program_unit iter_arg : %arg0 -> (%6, %7) : {
+          memref.dealloc %l1 : memref<6x1x64x64xf16, "L1">
+        }
       }
       return
     }
