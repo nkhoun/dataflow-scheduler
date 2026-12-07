@@ -27,7 +27,10 @@
 ///   - @<name> loads that buffer into the IAB and performs the actual
 ///     gather/scatter through ktdp_lowering.construct_indirect_access_tile.
 ///
-/// The orchestrator is updated to call the first before the second.  The two
+/// The orchestrator is updated to call the first before the second, at every
+/// call site of the second: the split is done once per function however many
+/// times the orchestrator calls it, and each call refills the address buffer
+/// from that call's own arguments just before reading it.  The two
 /// meet primarily at the address buffer, whose address is a compile-time
 /// constant both of them materialize; @<name>_idx_to_addr may additionally
 /// take whatever block arguments its address computation cannot do without
@@ -360,16 +363,16 @@ struct AddressBufferInfo {
 /// orchestrator at all, which is how a bare test input arrives.
 struct OrchestratorInfo {
   ModuleOp module;
-  /// Call site keyed by callee — each function can only be called once.
-  DenseMap<StringAttr, func::CallOp> call_sites;
+  /// Every call the orchestrator makes, keyed by callee, in IR order.
+  DenseMap<StringAttr, SmallVector<func::CallOp, 1>> call_sites;
   /// Symbol table of `module`, kept alive so that the forward declaration added
   /// for each candidate does not rebuild it.
   std::optional<SymbolTable> symbol_table;
 
-  /// Returns the call to @p callee, null if there are none.
-  func::CallOp getCallSite(StringAttr callee) const {
+  /// Returns every call to @p callee, empty if there are none.
+  ArrayRef<func::CallOp> getCallSites(StringAttr callee) const {
     auto it = call_sites.find(callee);
-    return it == call_sites.end() ? func::CallOp() : it->second;
+    return it == call_sites.end() ? ArrayRef<func::CallOp>() : it->second;
   }
 };
 
@@ -399,8 +402,6 @@ struct SplitCandidate {
   /// they convert `base_addr` and `stride` from elements to words.
   int64_t elem_bytes;
   int64_t word_size;
-  /// The orchestrator's single call to `func`, or null when it makes none.
-  func::CallOp call_site;
   /// $ind_addr_buf_dim_positions for the replacement lowering op.
   DenseI32ArrayAttr ind_addr_buf_dim_positions;
   /// Block arguments of `func` that idx_view's, base_addr's and stride's
@@ -559,10 +560,9 @@ static FailureOr<AddressBufferInfo> resolveAddressBufferInfo(
 
 /// Locates the orchestrator module, its function and every call that function
 /// makes.  All candidates update the same function, so this is looked up once
-/// instead of being rediscovered per candidate.  Validates that each function
-/// is called at most once, as the indirect compute group split requires a
-/// single address buffer per function.
-static FailureOr<OrchestratorInfo> resolveOrchestrator(ModuleOp top) {
+/// instead of being rediscovered per candidate.  A function may be called any
+/// number of times.
+static OrchestratorInfo resolveOrchestrator(ModuleOp top) {
   OrchestratorInfo orchestrator;
   for (auto child : top.getOps<ModuleOp>()) {
     if (!isOrchestratorModule(child)) continue;
@@ -574,23 +574,10 @@ static FailureOr<OrchestratorInfo> resolveOrchestrator(ModuleOp top) {
     return orchestrator;
   }
 
-  // Each function can only be called once, as the address buffer is filled by a
-  // single @<name>_idx_to_addr call placed before that call site.
-  LogicalResult walk_status = success();
   orchestrator.module.walk([&](func::CallOp call_op) {
-    StringAttr callee = call_op.getCalleeAttr().getAttr();
-    if (orchestrator.call_sites.contains(callee)) {
-      call_op->emitError(PASS_NAME ": the orchestrator calls '")
-          << callee.getValue()
-          << "' more than once; only a single call site per indirect compute "
-             "group is supported";
-      walk_status = failure();
-      return WalkResult::interrupt();
-    }
-    orchestrator.call_sites[callee] = call_op;
-    return WalkResult::advance();
+    orchestrator.call_sites[call_op.getCalleeAttr().getAttr()].push_back(
+        call_op);
   });
-  if (failed(walk_status)) return failure();
 
   orchestrator.symbol_table.emplace(orchestrator.module);
   return orchestrator;
@@ -765,7 +752,7 @@ static SmallVector<Value> collectForwardedArgs(
 /// were.
 static FailureOr<SplitCandidate> analyzeCandidate(
     ktdp::ConstructIndirectAccessTilesOp indirect_op,
-    const AddressBufferInfo& layout, const OrchestratorInfo& orchestrator) {
+    const AddressBufferInfo& layout) {
   SplitCandidate candidate;
   candidate.indirect_op = indirect_op;
   candidate.func = indirect_op->getParentOfType<func::FuncOp>();
@@ -878,8 +865,6 @@ static FailureOr<SplitCandidate> analyzeCandidate(
              << " bytes) is not a multiple of the " << candidate.word_size
              << "-byte word the indirect transfer addresses memory in";
   }
-
-  candidate.call_site = orchestrator.getCallSite(candidate.func.getNameAttr());
 
   // The last check reads attributes and operand chains without cloning
   // anything.
@@ -1275,7 +1260,7 @@ static void rewriteGatherScatterModule(
 /// @param orch_sym_table Symbol table of the orchestrator child module, so the
 ///                       declaration is inserted without invalidating it for
 ///                       the next candidate.
-/// @param target_call    The single func.call to the gather/scatter function
+/// @param target_call    One func.call to the gather/scatter function that
 ///                       this call must precede.  Its operands define what the
 ///                       child's arguments are bound to, so the orchestrator's
 ///                       own signature may differ freely from the child's in
@@ -1415,10 +1400,15 @@ static LogicalResult splitCandidate(const SplitCandidate& candidate,
       candidate.indir_dim, addr_info.compute_type, addr_info.iab_mem_space,
       addr_info.iab_base, candidate.ind_addr_buf_dim_positions);
 
-  if (candidate.call_site)
-    updateOrchestrator(*orchestrator.symbol_table, candidate.call_site, func,
+  // One address buffer serves every call: the orchestrator runs its calls one
+  // after another, so each @<name>_idx_to_addr call refills the buffer with
+  // the addresses of its own call's arguments just before that call reads it.
+  ArrayRef<func::CallOp> call_sites =
+      orchestrator.getCallSites(func.getNameAttr());
+  for (func::CallOp call_site : call_sites)
+    updateOrchestrator(*orchestrator.symbol_table, call_site, func,
                        idx_to_addr_func_name, candidate.forwarded_args);
-  else
+  if (call_sites.empty())
     LDBG(1) << "no orchestrator call site for @" << func.getName()
             << "; skipping orchestrator update";
 
@@ -1462,9 +1452,7 @@ struct IndirectComputeGroupSplitPass
         top, memory_tracker.getMemoryTree(), device_manager);
     if (failed(addr_info)) return signalPassFailure();
 
-    FailureOr<OrchestratorInfo> orchestrator_or_err = resolveOrchestrator(top);
-    if (failed(orchestrator_or_err)) return signalPassFailure();
-    OrchestratorInfo orchestrator = *orchestrator_or_err;
+    OrchestratorInfo orchestrator = resolveOrchestrator(top);
 
     // Symbol table of the top-level module, reused by every candidate to name
     // and insert its new @<name>_idx_to_addr child module.
@@ -1472,7 +1460,7 @@ struct IndirectComputeGroupSplitPass
 
     for (ktdp::ConstructIndirectAccessTilesOp indirect_op : candidate_ops) {
       FailureOr<SplitCandidate> candidate =
-          analyzeCandidate(indirect_op, *addr_info, orchestrator);
+          analyzeCandidate(indirect_op, *addr_info);
       if (failed(candidate)) return signalPassFailure();
       if (failed(splitCandidate(*candidate, *addr_info, orchestrator,
                                 top_sym_table, memory_tracker)))
