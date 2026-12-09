@@ -335,6 +335,12 @@ def AccessGranularityLegalizationPass
          byte-enables or masking).
       3. Integration with padding modes: leverages ZeroPadFront / ZeroPadBack
          transfer modes for sub-granule non-splat slices (boundary/tail tiles).
+      4. Indirect transfers: sets `dataflow_scheduler.access_granularity` on
+         ktdf.ind_data_transfer (gather: load unit and the `dir_src` memory
+         space; scatter: store unit and the `dir_dst` memory space) without
+         widening. Each indirect transfer is already limited to one indirect
+         address buffer entry and at most one SIMD vector by
+         indirect-access-loop-materialization.
   }];
   let constructor = "::scheduler::createAccessGranularityLegalizationPass()";
 }

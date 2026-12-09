@@ -17,7 +17,8 @@
 //===----------------------------------------------------------------------===//
 //
 // AccessGranularityLegalization: enforce hardware physical access_granularity
-// constraints across all ktdf.data_transfer operations.
+// constraints across all ktdf.data_transfer operations, and annotate
+// ktdf.ind_data_transfer operations with their access granularity.
 //
 // Runs immediately after path-expansion and before splat-legalization, once
 // all physical execution units and intermediate memory tiers are fully
@@ -47,6 +48,12 @@
 //      the program requested, which splat-legalization needs to determine
 //      hardware load overfetch. Splat-legalization handles widening splats
 //      itself.
+//   5. Annotates `dataflow_scheduler.access_granularity` on
+//      ktdf.ind_data_transfer (gather: load unit and `dir_src`; scatter:
+//      store unit and `dir_dst`). Indirect transfers are never widened,
+//      because indirect-access-loop-materialization already limits each one to
+//      a single indirect address buffer entry and at most one SIMD vector. The
+//      indirect lowering requires the annotation.
 //
 // Notes on scope:
 //   - Only load (read) widening is handled here; write widening requires
@@ -96,8 +103,7 @@ namespace {
 
 /// Resolve the unit kind for a transfer that lives inside a ktdf.stage.
 /// Returns nullptr when the stage has no unambiguous single applicable unit.
-static scheduler::ResourceType resolveUnitKind(
-    mlir::ktdf::DataTransferOp transfer) {
+static scheduler::ResourceType resolveUnitKind(mlir::Operation* transfer) {
   auto stage = transfer->getParentOfType<mlir::ktdf::StageOp>();
   if (!stage) return nullptr;
   auto units = stage.getApplicableUnits();
@@ -270,6 +276,55 @@ static mlir::LogicalResult legalizeTransfer(
   return mlir::success();
 }
 
+/// Annotate the access granularity of an indirect @p transfer. Indirect
+/// transfers are never widened: `indirect-access-loop-materialization` already
+/// limits each one to a single indirect address buffer entry and at most one
+/// SIMD vector, so only the granularity is recorded for the lowering.
+static mlir::LogicalResult legalizeIndTransfer(
+    mlir::ktdf::IndDataTransferOp transfer,
+    const mlir::ktdf_arch::ResourceKinds& resource_kinds) {
+  scheduler::ResourceType unit_kind = resolveUnitKind(transfer);
+  if (!unit_kind) return mlir::success();
+
+  if (transfer.isGather()) {
+    auto load_feature =
+        resource_kinds.getFeature<mlir::ktdf_arch::feature::Load>(unit_kind);
+    if (!load_feature) return mlir::success();
+
+    auto sizes = transfer.getStaticDirSrcSizesArray();
+    auto info = getMemRefTransferGranularity(
+        transfer.getDirSrc(),
+        sizes ? std::optional<llvm::ArrayRef<int64_t>>(*sizes) : std::nullopt,
+        load_feature);
+    if (!info) return mlir::success();
+
+    scheduler::setAccessGranularity(transfer, info->required_elements);
+    return mlir::success();
+  }
+
+  auto store_feature =
+      resource_kinds.getFeature<mlir::ktdf_arch::feature::Store>(unit_kind);
+  if (!store_feature) return mlir::success();
+
+  auto sizes = transfer.getStaticDirDstSizesArray();
+  auto info = getMemRefTransferGranularity(
+      transfer.getDirDst(),
+      sizes ? std::optional<llvm::ArrayRef<int64_t>>(*sizes) : std::nullopt,
+      store_feature);
+  if (!info) return mlir::success();
+
+  if (info->required_elements > info->elements) {
+    return transfer.emitError()
+           << "indirect store transfer of " << info->elements
+           << " elements cannot satisfy the hardware store access "
+              "granularity of "
+           << info->required_elements << " elements without write-widening";
+  }
+
+  scheduler::setAccessGranularity(transfer, info->required_elements);
+  return mlir::success();
+}
+
 struct AccessGranularityLegalizationPass
     : public scheduler::impl::AccessGranularityLegalizationPassBase<
           AccessGranularityLegalizationPass> {
@@ -293,13 +348,23 @@ struct AccessGranularityLegalizationPass
 
     // Collect first to avoid invalidating the walk while rewriting.
     llvm::SmallVector<mlir::ktdf::DataTransferOp> transfers;
-    module_op.walk([&](mlir::ktdf::DataTransferOp transfer) {
-      transfers.push_back(transfer);
+    llvm::SmallVector<mlir::ktdf::IndDataTransferOp> ind_transfers;
+    module_op.walk([&](mlir::Operation* op) {
+      if (auto transfer = mlir::dyn_cast<mlir::ktdf::DataTransferOp>(op))
+        transfers.push_back(transfer);
+      else if (auto ind = mlir::dyn_cast<mlir::ktdf::IndDataTransferOp>(op))
+        ind_transfers.push_back(ind);
     });
 
     mlir::IRRewriter rewriter(&getContext());
     for (auto transfer : transfers) {
       if (mlir::failed(legalizeTransfer(rewriter, transfer, resource_kinds))) {
+        signalPassFailure();
+        return;
+      }
+    }
+    for (auto transfer : ind_transfers) {
+      if (mlir::failed(legalizeIndTransfer(transfer, resource_kinds))) {
         signalPassFailure();
         return;
       }
