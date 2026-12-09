@@ -211,10 +211,13 @@ mlir::FailureOr<mlir::func::FuncOp> kernelOf(mlir::ModuleOp top) {
 /// An expression over values symbols stand for, as the operations computing it
 /// and what each of their operands is.
 ///
+/// A DAG: a value read by more than one operation, a root included,
+/// is recorded once and every reader refers to that one entry.
+///
 /// What it is for is up to whoever collected it: an address, a scalar, or a
 /// value a kernel passes to a program each has its own rules for which
 /// operations it may hold, and checks them against this.
-struct ExpressionTree {
+struct ExpressionDAG {
   /// The values symbols already stand for, each once, in the order the walk
   /// met them; `root_ids` are their ids.
   llvm::SmallVector<mlir::Value, 2> roots;
@@ -266,9 +269,9 @@ struct ExpressionTree {
 /// Depth-first, operands before results and operand 0 first, so the steps come
 /// out in an order they can be rebuilt in even where a value is read twice, and
 /// the same arithmetic always comes out the same.
-mlir::FailureOr<std::optional<ExpressionTree>> collectExpression(
+mlir::FailureOr<std::optional<ExpressionDAG>> collectExpression(
     mlir::Value value, const SymbolAllocator& symbols, bool report) {
-  ExpressionTree tree;
+  ExpressionDAG dag;
   // Each entry is an operation whose operands are being walked, and the index
   // of the next one to walk.
   llvm::SmallVector<std::pair<mlir::Operation*, unsigned>> stack;
@@ -277,25 +280,25 @@ mlir::FailureOr<std::optional<ExpressionTree>> collectExpression(
   // Records \p current if it is a leaf or was met already, returning null;
   // otherwise returns the operation to walk the operands of.
   auto enter = [&](mlir::Value current) -> mlir::FailureOr<mlir::Operation*> {
-    if (tree.refs.contains(current)) return nullptr;
+    if (dag.refs.contains(current)) return nullptr;
 
     if (std::optional<int64_t> id = symbols.inputSymbolIdFor(current)) {
-      tree.refs[current] = {OperandRef::Kind::Input,
-                            static_cast<int64_t>(tree.roots.size())};
-      tree.roots.push_back(current);
-      tree.root_ids.push_back(*id);
+      dag.refs[current] = {OperandRef::Kind::Symbol,
+                           static_cast<int64_t>(dag.roots.size())};
+      dag.roots.push_back(current);
+      dag.root_ids.push_back(*id);
       return nullptr;
     }
     if (std::optional<int64_t> constant = mlir::getConstantIntValue(current)) {
-      tree.refs[current] = {OperandRef::Kind::Constant, *constant};
+      dag.refs[current] = {OperandRef::Kind::Constant, *constant};
       return nullptr;
     }
     if (std::optional<llvm::DenseMap<mlir::Value, int64_t>> per_unit =
             perUnitConstantsOf(current)) {
-      tree.refs[current] = {OperandRef::Kind::PerUnitLeaf,
-                            static_cast<int64_t>(tree.per_unit_leaves.size())};
-      tree.per_unit_leaves.push_back(current);
-      tree.per_unit_constants.push_back(std::move(*per_unit));
+      dag.refs[current] = {OperandRef::Kind::PerUnitLeaf,
+                           static_cast<int64_t>(dag.per_unit_leaves.size())};
+      dag.per_unit_leaves.push_back(current);
+      dag.per_unit_constants.push_back(std::move(*per_unit));
       return nullptr;
     }
 
@@ -327,9 +330,9 @@ mlir::FailureOr<std::optional<ExpressionTree>> collectExpression(
     auto& [op, next] = stack.back();
     if (next == op->getNumOperands()) {
       on_stack.erase(op);
-      tree.refs[op->getResult(0)] = {OperandRef::Kind::Step,
-                                     static_cast<int64_t>(tree.steps.size())};
-      tree.steps.push_back(op);
+      dag.refs[op->getResult(0)] = {OperandRef::Kind::Step,
+                                    static_cast<int64_t>(dag.steps.size())};
+      dag.steps.push_back(op);
       stack.pop_back();
       continue;
     }
@@ -339,8 +342,8 @@ mlir::FailureOr<std::optional<ExpressionTree>> collectExpression(
     if (*child) stack.push_back({*child, 0});
   }
 
-  if (tree.roots.empty()) return std::optional<ExpressionTree>();
-  return std::optional<ExpressionTree>(std::move(tree));
+  if (dag.roots.empty()) return std::optional<ExpressionDAG>();
+  return std::optional<ExpressionDAG>(std::move(dag));
 }
 
 /// Whether a value a symbol stands for is among those \p value is computed
@@ -363,10 +366,10 @@ bool reachesRoot(mlir::Value value, const SymbolAllocator& symbols) {
   return false;
 }
 
-/// The first step of \p tree a definition cannot be written with, null if every
+/// The first step of \p dag a definition cannot be written with, null if every
 /// one can.
-mlir::Operation* firstUnreadableStep(const ExpressionTree& tree) {
-  for (mlir::Operation* step : tree.steps)
+mlir::Operation* firstUnreadableStep(const ExpressionDAG& dag) {
+  for (mlir::Operation* step : dag.steps)
     if (!readableAsDefinition(step)) return step;
   return nullptr;
 }
@@ -523,22 +526,22 @@ mlir::LogicalResult SymbolAllocator::declareCallOperand(
   }
   if (derived_operands_.contains(operand)) return mlir::success();
 
-  mlir::FailureOr<std::optional<ExpressionTree>> collected =
+  mlir::FailureOr<std::optional<ExpressionDAG>> collected =
       collectExpression(operand, *this, /*report=*/true);
   if (mlir::failed(collected)) return mlir::failure();
   // Arithmetic over constants alone is a number the compiler knows, as much as
   // a constant is.
   if (!collected->has_value()) return mlir::success();
-  const ExpressionTree& tree = **collected;
+  const ExpressionDAG& dag = **collected;
   // A per-grid query means nothing here: a kernel is not run per grid element,
   // its programs are.
-  if (!tree.per_unit_leaves.empty()) {
-    return tree.per_unit_leaves.front().getDefiningOp()->emitError()
+  if (!dag.per_unit_leaves.empty()) {
+    return dag.per_unit_leaves.front().getDefiningOp()->emitError()
            << "@" << call.getCallee()
            << " is passed a value computed from a per-grid query, which has no "
               "single value in a kernel";
   }
-  if (mlir::Operation* unreadable = firstUnreadableStep(tree)) {
+  if (mlir::Operation* unreadable = firstUnreadableStep(dag)) {
     return unreadable->emitError()
            << "@" << call.getCallee() << " is passed a value computed by '"
            << unreadable->getName()
@@ -553,7 +556,7 @@ mlir::LogicalResult SymbolAllocator::declareCallOperand(
   // what identifies a step, and a step another operand shares -- or the same
   // operand passed twice -- keeps the declaration it has.
   int64_t id = 0;
-  for (mlir::Operation* step : tree.steps) {
+  for (mlir::Operation* step : dag.steps) {
     mlir::Value result = step->getResult(0);
     if (std::optional<int64_t> existing = declaredIdOn(result)) {
       id = *existing;
@@ -564,9 +567,9 @@ mlir::LogicalResult SymbolAllocator::declareCallOperand(
     mlir::symbol::CreateIdOp::create(builder, step->getLoc(), result, id);
   }
   derived_operands_[operand] = id;
-  for (mlir::Value root : tree.roots) declareRoot(root, builder, declared);
+  for (mlir::Value root : dag.roots) declareRoot(root, builder, declared);
   LDBG(1) << "  the kernel passes @" << call.getCallee() << " symbol " << id
-          << ", over " << tree.roots.size() << " root(s)";
+          << ", over " << dag.roots.size() << " root(s)";
   return mlir::success();
 }
 
@@ -645,26 +648,26 @@ scheduler::takeSymbolicAddressApart(mlir::Value address,
   // Then the expression itself, with every leaf classified. A leaf is a value a
   // symbol stands for, a constant, or a per-grid query -- and nothing else,
   // because nothing else has a value this can say per grid element.
-  mlir::FailureOr<std::optional<ExpressionTree>> collected =
+  mlir::FailureOr<std::optional<ExpressionDAG>> collected =
       collectExpression(address, symbols, /*report=*/true);
   if (mlir::failed(collected)) return mlir::failure();
   if (!collected->has_value()) return std::optional<SymbolicAddress>();
-  ExpressionTree& tree = **collected;
+  ExpressionDAG& dag = **collected;
 
-  if (mlir::Operation* unreadable = firstUnreadableStep(tree)) {
+  if (mlir::Operation* unreadable = firstUnreadableStep(dag)) {
     return unreadable->emitError(
         "start address is computed from a run input by an operation whose "
         "definition cannot be written as a symbol expression");
   }
 
   SymbolicAddress taken;
-  taken.roots = std::move(tree.roots);
-  taken.inputs = std::move(tree.root_ids);
-  taken.expression = tree.steps;
-  for (size_t index = 0; index < tree.steps.size(); ++index)
-    taken.steps.push_back(tree.stepAt(index));
-  taken.per_unit_leaves = std::move(tree.per_unit_leaves);
-  const auto& per_unit_constants = tree.per_unit_constants;
+  taken.roots = std::move(dag.roots);
+  taken.inputs = std::move(dag.root_ids);
+  taken.expression = dag.steps;
+  for (size_t index = 0; index < dag.steps.size(); ++index)
+    taken.steps.push_back(dag.stepAt(index));
+  taken.per_unit_leaves = std::move(dag.per_unit_leaves);
+  const auto& per_unit_constants = dag.per_unit_constants;
 
   // What each unit's copy of the per-grid leaves is. Every leaf has to say
   // something for every unit the program runs on, or the map cannot be keyed.
@@ -966,14 +969,14 @@ mlir::FailureOr<int64_t> scheduler::declareScalarSymbol(
   // not once per grid element.
   // Not reported: to the pattern asking, a value that is not a symbol is a
   // fill this lowering does not apply to, not an error.
-  mlir::FailureOr<std::optional<ExpressionTree>> collected =
+  mlir::FailureOr<std::optional<ExpressionDAG>> collected =
       collectExpression(value, symbols, /*report=*/false);
   if (mlir::failed(collected) || !collected->has_value() ||
       !(*collected)->per_unit_leaves.empty()) {
     LDBG(1) << "  " << value << " is not an expression over symbols";
     return mlir::failure();
   }
-  const ExpressionTree& tree = **collected;
+  const ExpressionDAG& dag = **collected;
 
   // The arithmetic is rebuilt next to the program: the DataflowIR handed to
   // code generation must not read a value only a caller could supply.
@@ -986,31 +989,31 @@ mlir::FailureOr<int64_t> scheduler::declareScalarSymbol(
   // definition over an argument nothing declares could not be resolved. Only
   // the program's own arguments: a kernel's are declared by the allocator, once
   // a call is found to read them.
-  for (auto [root, root_id] : llvm::zip(tree.roots, tree.root_ids)) {
+  for (auto [root, root_id] : llvm::zip(dag.roots, dag.root_ids)) {
     auto arg = mlir::dyn_cast<mlir::BlockArgument>(root);
     if (!arg || arg.getOwner() != &entry || declaredIdOn(arg)) continue;
     mlir::symbol::CreateIdOp::create(builder, arg.getLoc(), arg, root_id);
   }
 
   // The value is a root itself.
-  if (tree.steps.empty()) return tree.root_ids.front();
+  if (dag.steps.empty()) return dag.root_ids.front();
 
   mlir::IRMapping mapping;
   DerivedKey key;
-  key.roots.assign(tree.roots.begin(), tree.roots.end());
+  key.roots.assign(dag.roots.begin(), dag.roots.end());
   int64_t id = 0;
-  for (auto [index, step] : llvm::enumerate(tree.steps)) {
+  for (auto [index, step] : llvm::enumerate(dag.steps)) {
     // A constant is a leaf of the expression rather than a step, but it can be
     // defined anywhere in the program, so it is copied beside the step too.
     for (mlir::Value operand : step->getOperands()) {
-      if (tree.refOf(operand).kind != OperandRef::Kind::Constant ||
+      if (dag.refOf(operand).kind != OperandRef::Kind::Constant ||
           mapping.contains(operand))
         continue;
       if (mlir::Operation* constant = operand.getDefiningOp())
         builder.clone(*constant, mapping);
     }
     mlir::Operation* clone = builder.clone(*step, mapping);
-    key.expression.push_back(tree.stepAt(index));
+    key.expression.push_back(dag.stepAt(index));
     if (clone->hasTrait<mlir::OpTrait::ConstantLike>()) continue;
 
     id = symbols.derivedIdFor(key).first;

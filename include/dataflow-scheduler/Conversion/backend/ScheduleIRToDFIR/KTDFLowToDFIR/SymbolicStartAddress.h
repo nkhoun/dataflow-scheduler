@@ -117,7 +117,7 @@ struct OperandRef {
     /// its inputs; in a kernel, a root. `value` is its position in the roots of
     /// the expression, not its id, so that two copies of the same arithmetic
     /// over different values in two places are told apart by those values.
-    Input,
+    Symbol,
     /// A value that differs per grid element but is known on each one; `value`
     /// is its position in the per-unit leaves, and what it is worth on a unit
     /// is in DerivedKey::terms.
