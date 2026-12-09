@@ -330,8 +330,8 @@ void KTIRPipelinePass::runOnOperation() {
 
   // The orchestration module holds calls, not pipelines: an outermost loop
   // there runs programs, and has nothing in it to build a pipeline from.
-  if (auto child = getChildOfTopmostModule(func);
-      child && isOrchestratorModule(child)) {
+  if (auto module = getChildOfTopmostModule(func);
+      module && isOrchestratorModule(module)) {
     LDBG(1) << "@" << func.getName()
             << " is in the orchestration module; no pipeline to build";
     return;

@@ -30,9 +30,9 @@
 
 namespace scheduler {
 
-/// Whether \p child is the orchestration module: the one child of the top-level
-/// module that carries no name.
-bool isOrchestratorModule(mlir::ModuleOp child);
+/// Whether \p module is the orchestration module: the one child of the
+/// top-level module that carries no name.
+bool isOrchestratorModule(mlir::ModuleOp module);
 
 /// The child module of the top-level module that \p op is in, or is, or null
 /// when it is in none. A lowered program nests a module of its own inside its

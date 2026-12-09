@@ -20,8 +20,8 @@
 
 namespace scheduler {
 
-bool isOrchestratorModule(mlir::ModuleOp child) {
-  return !child.getSymName().has_value();
+bool isOrchestratorModule(mlir::ModuleOp module) {
+  return !module.getSymName().has_value();
 }
 
 mlir::ModuleOp getChildOfTopmostModule(mlir::Operation* op) {
