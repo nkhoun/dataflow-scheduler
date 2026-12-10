@@ -21,6 +21,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "dataflow-scheduler/Conversion/frontend/KTIRToScheduleIR/Passes.h"
+#include "dataflow-scheduler/Dialect/Dataflow/Dataflow.h"
 #include "dataflow-scheduler/Dialect/KTDF/KTDFDialect.h"
 #include "dataflow-scheduler/Utils/ProgramModules.h"
 #include "ktir/Dialect/KTDP/KTDP.h"
@@ -115,6 +116,12 @@ struct KTIRLegalityCheckPass
           child && child->getParentOp() == module &&
           isOrchestratorModule(child)) {
         LDBG(1) << "  skipping the orchestration module";
+        return mlir::WalkResult::skip();
+      }
+      // A program unit is DFIR an earlier run scheduled, not KTIR: a program
+      // module that run left is checked, but the units in it are not.
+      if (mlir::isa<mlir::dataflow::ProgramUnitOp>(op)) {
+        LDBG(1) << "  skipping a program unit";
         return mlir::WalkResult::skip();
       }
 
