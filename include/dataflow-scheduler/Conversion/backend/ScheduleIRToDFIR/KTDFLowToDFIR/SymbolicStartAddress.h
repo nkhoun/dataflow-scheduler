@@ -335,6 +335,10 @@ class SymbolAllocator {
   /// Each callee's call in the kernel, by the callee's name, or null where it
   /// has more than one. Built once: the pass never adds, removes or rewrites a
   /// call, so this stays right for as long as the allocator lives.
+  ///
+  /// At this time, without a one call per function guarantee, symbols may not
+  /// be allocated properly resulting in potential bad result. Nothing in the
+  /// current pipeline introduces multiple calls to the same function.
   llvm::StringMap<mlir::func::CallOp> calls_;
   /// The id handed out for each derived address. Nothing iterates it, so the
   /// order does not matter.
