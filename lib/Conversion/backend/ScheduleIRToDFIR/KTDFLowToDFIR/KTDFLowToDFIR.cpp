@@ -134,8 +134,21 @@ struct KTDFLowToDFIRPass
       if (mlir::failed(discoverUnitTypes(split.work_ops, components))) {
         return signalPassFailure();
       }
+      // Units come from execute_on ops, which are wrapped into program units
+      // here, and from program units already built, which are left as they
+      // are: wrapping those again would nest them.
+      bool has_execute_on =
+          llvm::any_of(split.work_ops, [](mlir::Operation* op) {
+            return op
+                ->walk([](mlir::ktdf_lowering::ExecuteOnOp) {
+                  return mlir::WalkResult::interrupt();
+                })
+                .wasInterrupted();
+          });
       if (components.empty()) {
         LDBG(1) << "  no ktdf_lowering.execute_on ops; skipping function";
+      } else if (!has_execute_on) {
+        LDBG(1) << "  program units already built; not wrapping them again";
       } else {
         if (mlir::failed(buildProgramUnits(func, split.work_ops, components))) {
           return signalPassFailure();

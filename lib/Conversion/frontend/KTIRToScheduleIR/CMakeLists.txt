@@ -22,6 +22,7 @@ add_dataflow_scheduler_library(DataflowSchedulerKTIRToScheduleIR
     DataflowScheduler::Analysis
     DataflowScheduler::ArchViews
     DataflowScheduler::KTDFAnalysis
+    DataflowSchedulerDialects::DataflowDialect
     DataflowSchedulerDialects::KTDFDialect
     DataflowSchedulerDialects::KTDFArchAnalysis
     DataflowScheduler::KTDFTransforms
