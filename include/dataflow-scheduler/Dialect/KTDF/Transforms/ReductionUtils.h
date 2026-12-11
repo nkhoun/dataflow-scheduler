@@ -16,21 +16,36 @@
 //
 //===----------------------------------------------------------------------===//
 //
-// Utilities for reduction-related transforms that work with a Load / Compute /
-// Store three-stage pipeline pattern:
+// Utilities for reduction-related transforms.
 //
+// Analysis of a reduction linalg.generic:
+//   findReductionSimdDims   — the reduction dims behind an input's trailing
+//                             axes that hold one SIMD vector.
+//   getDefaultComputeUnit,  — the compute unit whose vector lanes size a SIMD
+//   findDefaultComputeUnit    vector.
+//   findReductionCombiner   — how a result accumulates: the combiner C of
+//                             C(f(inputs), g(acc)) (ReductionCombiner).
+//   buildReductionMergeBody — the body that merges partial results by C
+//                             alone.
+//
+// The Load / Compute / Store three-stage chunk pipeline:
 //   FifoPrivateResult    — named-accessor wrapper for a ktdf.private result
 //                          list produced by StageFactory::buildFifoPrivate.
 //   ChunkPipelineConfig  — describes the FIFO slot layout and token count for
 //                          one chunk-pipeline iteration.
+//   ChunkLoadInput       — one input as the Load stage transfers it: its
+//                          buffer and the dims it is chunked along.
 //   StageFactory         — builds Load / Compute / Store stages inside a
 //                          ktdf.pipeline body driven by a ChunkPipelineConfig.
 //                          Also exposes static pipeline-shape query methods:
-//                            findLoadStage    — upstream sibling via token
-//                            chain. findStoreStage   — downstream sibling via
-//                            token chain. findLoadTransfer — trace the
-//                            memref→fifo_in path. findStoreTransfer— trace the
-//                            fifo_out→memref path.
+//                            findLoadStage     — upstream sibling via the
+//                                                token chain.
+//                            findStoreStage    — downstream sibling via the
+//                                                token chain.
+//                            findLoadTransfer  — trace an input's
+//                                                memref→fifo_in path.
+//                            findStoreTransfer — trace the fifo_out→memref
+//                                                path.
 //
 // These helpers assume the Load / Compute / Store pipeline shape produced by
 // StageCoarsening and are intentionally kept in the transform layer rather
@@ -58,12 +73,12 @@
 namespace mlir::ktdf {
 
 // ---------------------------------------------------------------------------
-// Return the SIMD dims of the reduction: the loop dimensions behind the
-// trailing input axes that together hold one SIMD vector of `simd_elements`
-// elements, if they are reductions. The SIMD dims need not be the last axis
-// alone; they can span several, e.g. [..., 64, 2] for a 128-element SIMD
-// vector.
-// The input may be a ranked tensor or a memref.
+// Return the SIMD dims of the reduction for its first input: the loop
+// dimensions behind the trailing axes of that input that together hold one
+// SIMD vector of `simd_elements` elements, if they are reductions. For any
+// other input, use the OpOperand overload below. The SIMD dims need not be the
+// last axis alone; they can span several, e.g. [..., 64, 2] for a 128-element
+// SIMD vector. The input may be a ranked tensor or a memref.
 //
 // The axes are taken from the last one back until their sizes reach
 // `simd_elements` (or the axes run out). Unit axes are passed over, and a
@@ -82,11 +97,12 @@ FailureOr<SmallVector<unsigned>> findReductionSimdDims(
     function_ref<InFlightDiagnostic()> emit_error = {});
 
 // ---------------------------------------------------------------------------
-// As above, with the SIMD vector sized by `compute`: as many elements of the
-// first input as `compute` has vector lanes.
+// As above, for `input`, any DPS input of a reduction linalg.generic: the
+// SIMD dims behind its own trailing axes, through its own indexing map. The
+// overload above is this for the first input.
 // ---------------------------------------------------------------------------
 FailureOr<SmallVector<unsigned>> findReductionSimdDims(
-    linalg::GenericOp generic_op, ktdf_arch::ExecutionUnitOp compute,
+    OpOperand& input, int64_t simd_elements,
     function_ref<InFlightDiagnostic()> emit_error = {});
 
 // ---------------------------------------------------------------------------
@@ -110,6 +126,55 @@ ktdf_arch::ExecutionUnitOp getDefaultComputeUnit(
 // ---------------------------------------------------------------------------
 ktdf_arch::ExecutionUnitOp findDefaultComputeUnit(
     const ktdf_arch::ResourceKinds& kinds);
+
+// ---------------------------------------------------------------------------
+// How one result of a reduction linalg.generic accumulates: the op that
+// accumulates it, and the op, if any, the running value passes through on its
+// way there.
+// ---------------------------------------------------------------------------
+struct ReductionCombiner {
+  Operation* accumulates = nullptr;  // C: the op whose result is yielded
+  unsigned running_operand = 0;  // the operand of C the running value reaches
+  Operation* through = nullptr;  // g in C(f(inputs), g(acc)), or null
+};
+
+// ---------------------------------------------------------------------------
+// Return the combiner of result `result` of `generic`, whose body yields it as
+//   C(f(inputs...), g(acc))
+// with the two operands of C in either order, where
+//   - C is associative and commutative: addf/addi, mulf/muli,
+//     maximumf/minimumf, maxnumf/minnumf, max/min si/ui, andi/ori/xori;
+//   - f(inputs...) depends on no accumulator. It is any expression of the
+//     inputs, or an input itself;
+//   - g is absent, or is the math.absf of an absmax: C is a maxnumf or a
+//     maximumf whose other operand is a math.absf too.
+// or as math.fma(x, y, acc), the body of a contraction: that accumulates x * y
+// with an addf, and is returned as `accumulates` with running_operand 2.
+//
+// Fails on any other body. The reason is appended to `emit_error()` if given;
+// without it the failure is silent.
+// ---------------------------------------------------------------------------
+FailureOr<ReductionCombiner> findReductionCombiner(
+    linalg::GenericOp generic, unsigned result,
+    function_ref<InFlightDiagnostic()> emit_error = {});
+
+// ---------------------------------------------------------------------------
+// Give `merge` the body that merges partial results of `src`. `merge` is a
+// linalg.generic with an empty region, whose inputs are one partial result per
+// result of `src` and whose inits are one carried result per result of `src`.
+// The body takes them in that order,
+//   ^bb0(%partial_0, ..., %partial_n, %carried_0, ..., %carried_n)
+// and yields, per result, its combiner over the two alone:
+//   C(stand(partial), stand(carried)),  stand(v) = g(v) with a g, else v
+// or addf(partial, carried) for a math.fma, whose combiner is an addf.
+// Nothing of f is rebuilt, since every partial result has had it applied.
+// The abs of an absmax is kept: every partial result is non-negative, so abs
+// is the identity on it, and the merge keeps the maxnumf(absf, absf) form the
+// absmax lowering recognizes.
+//
+// Every result of `src` must have a combiner (see findReductionCombiner).
+// ---------------------------------------------------------------------------
+void buildReductionMergeBody(linalg::GenericOp src, linalg::GenericOp merge);
 
 // ---------------------------------------------------------------------------
 // Result of StageFactory::buildFifoPrivate.
@@ -144,7 +209,9 @@ struct FifoPrivateResult {
 //
 // Slot groups (parallel vectors; index i selects one logical slot within that
 // group):
-//   in_slot_types     — FifoSlotType for each input-chunk FIFO (Load → Compute)
+//   in_slot_types     — FifoSlotType for each input-chunk FIFO (Load →
+//                       Compute): one per DPS input of the reduction, in
+//                       input order
 //   partial_slot_types— FifoSlotType for each partial-accum FIFO (Load →
 //                       Compute, non-first iterations only); may be empty.
 //   out_slot_types    — FifoSlotType for each result FIFO (Compute → Store)
@@ -161,6 +228,22 @@ struct ChunkPipelineConfig {
   SmallVector<ktdf::FifoSlotType> partial_slot_types;
   SmallVector<ktdf::FifoSlotType> out_slot_types;
   unsigned n_tokens = 0;
+};
+
+// ---------------------------------------------------------------------------
+// One input of a chunk pipeline, as the Load stage transfers it into its
+// in-slot: a chunk of `memref`, cut along `input_dims`.
+//
+// `input_dims` holds the input tensor dim each chunked reduction loop dim
+// indexes, in the order of the chunk sizes and loop IVs passed to
+// StageFactory::buildLoadStage. Each input has its own, since the inputs of
+// one reduction need not be indexed alike (e.g. `k` is the trailing axis of
+// A[m, k] and the leading one of B[k, n]).
+// ---------------------------------------------------------------------------
+struct ChunkLoadInput {
+  Value memref;
+  MemRefType memref_type;
+  SmallVector<unsigned> input_dims;
 };
 
 // ---------------------------------------------------------------------------
@@ -226,8 +309,9 @@ class StageFactory {
   // -------------------------------------------------------------------------
   // Emit the Load stage inside a chunk pipeline.
   //
-  // For each slot in cfg.in_slot_types: transfers one input chunk slice from
-  // input_memref into the corresponding in-slot (input_memref → fifo_in[i]).
+  // For each input i: transfers its chunk slice from inputs[i].memref into
+  // in-slot i (inputs[i].memref → fifo_in[i]). There is one input per slot in
+  // cfg.in_slot_types.
   //
   // For each slot in cfg.partial_slot_types: on non-first iterations
   // (!condition) transfers the running partial accumulator from partial_memref
@@ -239,15 +323,14 @@ class StageFactory {
   //
   // Parameters:
   //   condition          — i1 value; true on the first chunk iteration.
-  //   input_memref       — source buffer for the input chunk.
-  //   input_memref_type  — type of input_memref (cached to avoid re-cast).
+  //   inputs             — each input's source buffer, its type, and the
+  //                        input dims that are being chunked, one per chunked
+  //                        reduction loop dim.
   //   partial_memref     — local memory buffer reused as the partial
   //                        accumulator.
   //   output_memref_type — type of partial_memref (cached to avoid re-cast).
-  //   input_dims         — dims of the input tensor that are being chunked,
-  //                        one per chunked reduction loop dim.
-  //   chunk_sizes        — size of one chunk along each of input_dims.
-  //   dim_ivs            — loop IVs (or c0) for each of input_dims.
+  //   chunk_sizes        — size of one chunk along each chunked loop dim.
+  //   dim_ivs            — loop IVs (or c0) for each chunked loop dim.
   //   cfg                — slot layout and token count for this pipeline.
   //
   // Input memref layout: dim-0 is the batch/local slot index; dims 1..rank-1
@@ -255,19 +338,17 @@ class StageFactory {
   // source offset is encoded as iv_j * chunk_size[j] in the AffineMap (to
   // avoid emitting arith.muli, which the backend does not accept as an index).
   // -------------------------------------------------------------------------
-  void buildLoadStage(Value condition, Value input_memref,
-                      MemRefType input_memref_type, Value partial_memref,
-                      MemRefType output_memref_type,
-                      ArrayRef<unsigned> input_dims,
+  void buildLoadStage(Value condition, ArrayRef<ChunkLoadInput> inputs,
+                      Value partial_memref, MemRefType output_memref_type,
                       ArrayRef<int64_t> chunk_sizes, ArrayRef<Value> dim_ivs,
                       const ChunkPipelineConfig& cfg);
 
   // -------------------------------------------------------------------------
   // Emit the Compute stage inside a chunk pipeline.
   //
-  // Reads the input chunk from fifo_in[0] unconditionally, then runs a first
-  // cloned linalg.generic against a fresh tensor.empty to produce an
-  // intermediate partial result.
+  // Reads each input's chunk from its fifo_in[i] unconditionally, then runs a
+  // first cloned linalg.generic over them against a fresh tensor.empty to
+  // produce an intermediate partial result.
   //
   // When the generic's init states the value its accumulator starts from (a
   // splat arith.constant), that value is applied exactly once:
@@ -278,9 +359,10 @@ class StageFactory {
   //   - condition == true  (first iteration):
   //       yield the first generic result directly (no prior partial).
   //   - condition == false (subsequent iterations):
-  //       read the running partial from fifo_partial[0], run a second cloned
-  //       linalg.generic with input=partial and output=first generic result,
-  //       and yield the second generic result.
+  //       read the running partial from fifo_partial[0], merge it into the
+  //       first generic result with a second linalg.generic (input=partial,
+  //       output=first generic result) whose body is the reduction's combiner
+  //       alone (see buildReductionMergeBody), and yield its result.
   //
   // The conditional result is written to fifo_out[0] (unconditional).
   //
@@ -290,13 +372,15 @@ class StageFactory {
   //
   // Parameters:
   //   condition               — i1 value; true on the first chunk iteration.
-  //   chunk_input_tensor_type — tensor type for one input chunk.
+  //   chunk_input_types       — tensor type of one chunk of each input, in
+  //                             DPS input order.
   //   output_tensor_type      — tensor type for the reduction result.
-  //   generic_op              — original linalg.generic to clone.
+  //   generic_op              — original linalg.generic to clone. Its result
+  //                             must have a combiner (findReductionCombiner).
   //   cfg                     — slot layout and token count for this pipeline.
   // -------------------------------------------------------------------------
   void buildComputeStage(Value condition,
-                         RankedTensorType chunk_input_tensor_type,
+                         ArrayRef<RankedTensorType> chunk_input_types,
                          RankedTensorType output_tensor_type,
                          linalg::GenericOp generic_op,
                          const ChunkPipelineConfig& cfg);
@@ -312,8 +396,7 @@ class StageFactory {
   //   token n_tokens-1 : Compute → Store (depends_in).
   //
   // Parameters:
-  //   partial_memref — local memory destination buffer (same as the one the
-  //   Load
+  //   partial_memref — local memory destination buffer (the same one the Load
   //                    stage reads the running partial result from).
   //   cfg            — slot layout and token count for this pipeline.
   // -------------------------------------------------------------------------
@@ -340,14 +423,14 @@ class StageFactory {
   static auto findStoreStage(ktdf::PipelineOp pipeline,
                              ktdf::StageOp compute_stage) -> StageOp;
 
-  /// Trace the input data path for a reduction linalg.generic:
-  ///   generic.inputs[0] ← ReadFromFifoOp(fifo_in) ←
+  /// Trace the data path of DPS input `input` of a reduction linalg.generic:
+  ///   generic.inputs[input] ← ReadFromFifoOp(fifo_in) ←
   ///   DataTransferOp(src=input_memref, dst=fifo_in) in load_stage
   ///
   /// Returns {load_transfer, read_from_fifo}, or {nullptr, nullptr} on
   /// failure.
   static auto findLoadTransfer(ktdf::StageOp load_stage,
-                               linalg::GenericOp generic_op)
+                               linalg::GenericOp generic_op, unsigned input)
       -> std::pair<ktdf::DataTransferOp, ktdf::ReadFromFifoOp>;
 
   /// Trace the output data path for a reduction linalg.generic:

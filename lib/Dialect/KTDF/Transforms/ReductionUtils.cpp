@@ -16,7 +16,9 @@
 //
 //===----------------------------------------------------------------------===//
 //
-// Definitions for StageFactory methods declared in ReductionUtils.h.
+// Definitions for the reduction utilities declared in ReductionUtils.h: the
+// SIMD-dims and compute-unit queries, the combiner analysis and merge-body
+// builder, and the StageFactory methods.
 //
 //===----------------------------------------------------------------------===//
 
@@ -26,10 +28,11 @@
 
 #include "dataflow-scheduler/Dialect/KTDF/Utils/Utils.h"
 #include "dataflow-scheduler/Dialect/KTDFArch/Analysis/Mapping.h"
-#include "dataflow-scheduler/Transforms/Utils/Utils.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
+#include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/AffineExpr.h"
@@ -43,13 +46,13 @@ namespace mlir::ktdf {
 // findReductionSimdDims
 // ---------------------------------------------------------------------------
 FailureOr<SmallVector<unsigned>> findReductionSimdDims(
-    linalg::GenericOp generic_op, int64_t simd_elements,
+    OpOperand& input, int64_t simd_elements,
     function_ref<InFlightDiagnostic()> emit_error) {
-  auto input_type =
-      dyn_cast<ShapedType>(generic_op.getInputs().front().getType());
+  auto generic_op = cast<linalg::GenericOp>(input.getOwner());
+  auto input_type = dyn_cast<ShapedType>(input.get().getType());
   if (!input_type || !input_type.hasRank()) return SmallVector<unsigned>();
 
-  AffineMap input_map = generic_op.getIndexingMapsArray().front();
+  AffineMap input_map = generic_op.getMatchingIndexingMap(&input);
   auto iter_types = generic_op.getIteratorTypesArray();
 
   SmallVector<unsigned> reduction_dims;
@@ -95,13 +98,10 @@ FailureOr<SmallVector<unsigned>> findReductionSimdDims(
 }
 
 FailureOr<SmallVector<unsigned>> findReductionSimdDims(
-    linalg::GenericOp generic_op, ktdf_arch::ExecutionUnitOp compute,
+    linalg::GenericOp generic_op, int64_t simd_elements,
     function_ref<InFlightDiagnostic()> emit_error) {
-  auto input_type = cast<ShapedType>(generic_op.getInputs().front().getType());
-  return findReductionSimdDims(
-      generic_op,
-      scheduler::getVectorLanes(input_type.getElementType(), compute),
-      emit_error);
+  return findReductionSimdDims(*generic_op.getDpsInputOperand(0), simd_elements,
+                               emit_error);
 }
 
 // ---------------------------------------------------------------------------
@@ -132,6 +132,224 @@ ktdf_arch::ExecutionUnitOp findDefaultComputeUnit(
     compute = unit;
   }
   return compute;
+}
+
+// ---------------------------------------------------------------------------
+// The operand of the two-operand `accumulates` on which the value `running`
+// reaches it, either directly or through one single-operand op. nullopt where
+// it reaches it on neither.
+// ---------------------------------------------------------------------------
+static std::optional<unsigned> findRunningOperand(Operation* accumulates,
+                                                  Value running) {
+  for (unsigned i = 0; i < 2; ++i) {
+    Value side = accumulates->getOperand(i);
+    if (side == running) return i;
+    Operation* through = side.getDefiningOp();
+    if (through != nullptr && through->getNumOperands() == 1 &&
+        through->getOperand(0) == running)
+      return i;
+  }
+  return std::nullopt;
+}
+
+// ---------------------------------------------------------------------------
+// Whether `value`, used in the body of `generic`, depends on one of the
+// body's accumulators: the block arguments of its inits.
+//
+// Partial results are merged by the combiner C alone, which drops f from
+// C(f(inputs), g(acc)). That is the reduction only when f is a function of the
+// inputs, so that the chunk generic has applied it to every element already.
+// When f reads an accumulator, as in x * acc + acc, the reduction is not a
+// fold of C over values of f, and a merge by C alone gives a wrong result.
+//
+// The walk follows the use-def chain of `value` back through the body, with a
+// worklist and a `seen` set so a shared subexpression is visited once:
+//   - a block argument of the body is an input element (number < the number
+//     of inputs), which is fine, or an accumulator, which is the answer;
+//   - a value defined above the body, e.g. a captured constant, depends on no
+//     accumulator;
+//   - an op in the body contributes its operands, and the operands of every
+//     op nested in its regions.
+// Every accumulator counts, not only the one of the result being checked: in a
+// reduction with two results, the f of one must not read the other's.
+//
+//   acc + x * x     ->  mulf(x, x) reaches only x       ->  false
+//   acc + x * %c    ->  %c is defined above the body    ->  false
+//   x * acc + acc   ->  mulf(x, acc) reaches acc        ->  true
+// ---------------------------------------------------------------------------
+static bool dependsOnAccumulator(linalg::GenericOp generic, Value value) {
+  Block* body = generic.getBody();
+  const unsigned num_inputs = generic.getNumDpsInputs();
+  SmallVector<Value> worklist = {value};
+  llvm::DenseSet<Value> seen;
+  while (!worklist.empty()) {
+    Value current = worklist.pop_back_val();
+    if (!seen.insert(current).second) continue;
+    // The body's block arguments are the input elements, then the
+    // accumulators. A block argument of a region nested in the body, such as
+    // the IV of an scf.for, is neither, and is passed over.
+    if (auto argument = dyn_cast<BlockArgument>(current)) {
+      if (argument.getOwner() == body && argument.getArgNumber() >= num_inputs)
+        return true;
+      continue;
+    }
+    // Not a block argument, so `current` is the result of an op. A value from
+    // above the body depends on no accumulator. An op in the body may use one
+    // in a region of its own (an scf.if, say) without having it as an operand,
+    // so every op nested in it is looked through as well. Values defined
+    // inside those regions are queued too, and passed over by the check below
+    // once popped, their defining ops having been walked already.
+    Operation* def = current.getDefiningOp();
+    if (def->getBlock() != body) continue;
+    def->walk([&](Operation* nested) {
+      llvm::append_range(worklist, nested->getOperands());
+    });
+  }
+  return false;
+}
+
+// ---------------------------------------------------------------------------
+// Whether `accumulates`, whose running value reaches it through `through`,
+// is an absmax: a math.absf of the running value under an arith.maxnumf or
+// arith.maximumf, whose other operand `input_side` is a math.absf too.
+// ---------------------------------------------------------------------------
+static bool isAbsMax(Operation* accumulates, Operation* through,
+                     Value input_side) {
+  return isa<math::AbsFOp>(through) &&
+         isa<arith::MaxNumFOp, arith::MaximumFOp>(accumulates) &&
+         input_side.getDefiningOp<math::AbsFOp>() != nullptr;
+}
+
+// ---------------------------------------------------------------------------
+// findReductionCombiner
+// ---------------------------------------------------------------------------
+FailureOr<ReductionCombiner> findReductionCombiner(
+    linalg::GenericOp generic, unsigned result,
+    function_ref<InFlightDiagnostic()> emit_error) {
+  auto fail = [&]() -> InFlightDiagnostic {
+    if (emit_error) return emit_error() << "result " << result << " ";
+    return InFlightDiagnostic();
+  };
+
+  Block* body = generic.getBody();
+  auto yield = cast<linalg::YieldOp>(body->getTerminator());
+  Operation* accumulates = yield.getOperand(result).getDefiningOp();
+  BlockArgument running = generic.getMatchingBlockArgument(
+      generic.getDpsInitOperand(static_cast<int64_t>(result)));
+
+  // math.fma(x, y, acc), the body of a contraction, accumulates x * y with an
+  // addf: that is its combiner, over the accumulator and the product.
+  if (auto fma = dyn_cast_if_present<math::FmaOp>(accumulates);
+      fma && fma->getBlock() == body) {
+    if (fma.getC() != running) {
+      fail() << "is not accumulated over the value running through it";
+      return failure();
+    }
+    if (dependsOnAccumulator(generic, fma.getA()) ||
+        dependsOnAccumulator(generic, fma.getB())) {
+      fail() << "accumulates a value that depends on an accumulator, not on "
+                "the inputs alone";
+      return failure();
+    }
+    return ReductionCombiner{fma, /*running_operand=*/2, /*through=*/nullptr};
+  }
+
+  if (accumulates == nullptr || accumulates->getBlock() != body ||
+      !isa<arith::AddFOp, arith::AddIOp, arith::MulFOp, arith::MulIOp,
+           arith::MaximumFOp, arith::MinimumFOp, arith::MaxNumFOp,
+           arith::MinNumFOp, arith::MaxSIOp, arith::MinSIOp, arith::MaxUIOp,
+           arith::MinUIOp, arith::AndIOp, arith::OrIOp, arith::XOrIOp>(
+          accumulates)) {
+    fail() << "is not accumulated by an associative and commutative op";
+    return failure();
+  }
+
+  std::optional<unsigned> running_operand =
+      findRunningOperand(accumulates, running);
+  if (!running_operand) {
+    fail() << "is not accumulated over the value running through it";
+    return failure();
+  }
+  Value running_side = accumulates->getOperand(*running_operand);
+  Value input_side = accumulates->getOperand(1 - *running_operand);
+
+  if (dependsOnAccumulator(generic, input_side)) {
+    fail() << "accumulates a value that depends on an accumulator, not on the "
+              "inputs alone";
+    return failure();
+  }
+
+  Operation* through =
+      running_side == running ? nullptr : running_side.getDefiningOp();
+  if (through != nullptr && !isAbsMax(accumulates, through, input_side)) {
+    fail() << "passes the running value through " << through->getName()
+           << " before accumulating it, which only the math.absf of an "
+              "absmax may do";
+    return failure();
+  }
+
+  return ReductionCombiner{accumulates, *running_operand, through};
+}
+
+// ---------------------------------------------------------------------------
+// buildReductionMergeBody
+// ---------------------------------------------------------------------------
+void buildReductionMergeBody(linalg::GenericOp src, linalg::GenericOp merge) {
+  const unsigned results = static_cast<unsigned>(src.getNumDpsInits());
+
+  OpBuilder builder(merge.getContext());
+  Block* body = builder.createBlock(&merge.getRegion());
+
+  // A partial result in, then the carried one out, per result.
+  for (unsigned pass = 0; pass < 2; ++pass) {
+    for (unsigned r = 0; r < results; ++r) {
+      Type type =
+          src.getMatchingBlockArgument(src.getDpsInitOperand(r)).getType();
+      body->addArgument(type, merge.getLoc());
+    }
+  }
+
+  builder.setInsertionPointToEnd(body);
+  SmallVector<Value> accumulated;
+  for (unsigned r = 0; r < results; ++r) {
+    FailureOr<ReductionCombiner> combiner = findReductionCombiner(src, r);
+    assert(succeeded(combiner) && "merging a result that has no combiner");
+
+    // What stands in for a side is g rebuilt over the argument where there is
+    // a g, and the argument itself where there is not.
+    auto standIn = [&](Value argument) -> Value {
+      if (combiner->through == nullptr) return argument;
+      Operation* rebuilt = combiner->through->clone();
+      rebuilt->setOperand(0, argument);
+      builder.insert(rebuilt);
+      return rebuilt->getResult(0);
+    };
+
+    Value partial = body->getArgument(r);
+    Value carried = body->getArgument(results + r);
+
+    // A math.fma accumulates with an addf, so the partial results are merged
+    // with one: the product has been taken already.
+    if (auto fma = dyn_cast<math::FmaOp>(combiner->accumulates)) {
+      accumulated.push_back(arith::AddFOp::create(
+          builder, fma.getLoc(), partial, carried, fma.getFastmathAttr()));
+      continue;
+    }
+
+    // Stand-ins are built in operand order, and each keeps its side: the
+    // carried result runs where the accumulator ran.
+    SmallVector<Value, 2> operands;
+    for (unsigned i = 0; i < 2; ++i) {
+      operands.push_back(
+          standIn(i == combiner->running_operand ? carried : partial));
+    }
+    Operation* combines = combiner->accumulates->clone();
+    combines->setOperands(operands);
+    builder.insert(combines);
+    accumulated.push_back(combines->getResult(0));
+  }
+
+  linalg::YieldOp::create(builder, merge.getLoc(), accumulated);
 }
 
 // ---------------------------------------------------------------------------
@@ -194,10 +412,10 @@ FifoPrivateResult StageFactory::buildFifoPrivate(
 }
 
 void StageFactory::buildLoadStage(
-    Value condition, Value input_memref, MemRefType input_memref_type,
-    Value partial_memref, MemRefType output_memref_type,
-    ArrayRef<unsigned> input_dims, ArrayRef<int64_t> chunk_sizes,
+    Value condition, ArrayRef<ChunkLoadInput> inputs, Value partial_memref,
+    MemRefType output_memref_type, ArrayRef<int64_t> chunk_sizes,
     ArrayRef<Value> dim_ivs, const ChunkPipelineConfig& cfg) {
+  assert(inputs.size() == cfg.in_slot_types.size() && "one input per in-slot");
   // token 0: Load → Compute synchronisation (ChunkPipelineConfig convention).
   auto stage =
       ktdf::StageOp::create(pipe_bldr_, loc_,
@@ -211,7 +429,8 @@ void StageFactory::buildLoadStage(
   Value c0 = arith::ConstantIndexOp::create(b, loc_, 0);
   Value local_slot_idx = emitLocalSlotIdx(b, c0);
 
-  // Build the shared source index vector and AffineMap for all in-slots.
+  // Transfer each input's chunk into its in-slot, through a source index
+  // vector and AffineMap of its own.
   //
   // dim-0 of the memref is the batch/local slot (index = local_slot_idx, size =
   // 1). dims 1..rank-1 correspond to input tensor dims 0..rank-2:
@@ -225,48 +444,47 @@ void StageFactory::buildLoadStage(
   // Encoding iv * chunk_size inside the AffineMap avoids emitting an
   // arith.muli SSA value as an index operand, which the backend does not
   // support.
-  int64_t input_rank = input_memref_type.getRank();
-  SmallVector<Value> src_indices;
-  SmallVector<int64_t> src_static_sizes;
-  SmallVector<AffineExpr> map_results;
-  src_indices.reserve(static_cast<size_t>(input_rank));
-  src_static_sizes.reserve(static_cast<size_t>(input_rank));
-  map_results.reserve(static_cast<size_t>(input_rank));
+  for (auto [slot, input] : llvm::enumerate(inputs)) {
+    int64_t input_rank = input.memref_type.getRank();
+    SmallVector<Value> src_indices;
+    SmallVector<int64_t> src_static_sizes;
+    SmallVector<AffineExpr> map_results;
+    src_indices.reserve(static_cast<size_t>(input_rank));
+    src_static_sizes.reserve(static_cast<size_t>(input_rank));
+    map_results.reserve(static_cast<size_t>(input_rank));
 
-  // dim-0: batch/local slot.
-  src_indices.push_back(local_slot_idx);
-  src_static_sizes.push_back(1);
-  map_results.push_back(getAffineDimExpr(0, b.getContext()));
+    // dim-0: batch/local slot.
+    src_indices.push_back(local_slot_idx);
+    src_static_sizes.push_back(1);
+    map_results.push_back(getAffineDimExpr(0, b.getContext()));
 
-  // dims 1..rank-1.
-  for (int64_t i = 1; i < input_rank; ++i) {
-    int64_t input_dim = i - 1;
-    auto it = llvm::find(input_dims, input_dim);
-    unsigned dim_idx = static_cast<unsigned>(i);
-    if (it != input_dims.end()) {
-      size_t j = static_cast<size_t>(it - input_dims.begin());
-      src_indices.push_back(dim_ivs[j]);
-      src_static_sizes.push_back(chunk_sizes[j]);
-      // iv_j * chunk_size[j]: constant multiplication stays in the map.
-      map_results.push_back(getAffineDimExpr(dim_idx, b.getContext()) *
-                            chunk_sizes[j]);
-    } else {
-      src_indices.push_back(c0);
-      src_static_sizes.push_back(input_memref_type.getDimSize(i));
-      map_results.push_back(getAffineDimExpr(dim_idx, b.getContext()));
+    // dims 1..rank-1.
+    for (int64_t i = 1; i < input_rank; ++i) {
+      int64_t input_dim = i - 1;
+      auto it = llvm::find(input.input_dims, input_dim);
+      unsigned dim_idx = static_cast<unsigned>(i);
+      if (it != input.input_dims.end()) {
+        size_t j = static_cast<size_t>(it - input.input_dims.begin());
+        src_indices.push_back(dim_ivs[j]);
+        src_static_sizes.push_back(chunk_sizes[j]);
+        // iv_j * chunk_size[j]: constant multiplication stays in the map.
+        map_results.push_back(getAffineDimExpr(dim_idx, b.getContext()) *
+                              chunk_sizes[j]);
+      } else {
+        src_indices.push_back(c0);
+        src_static_sizes.push_back(input.memref_type.getDimSize(i));
+        map_results.push_back(getAffineDimExpr(dim_idx, b.getContext()));
+      }
     }
-  }
 
-  AffineMap input_map =
-      AffineMap::get(static_cast<unsigned>(input_rank),
-                     /*symbolCount=*/0, map_results, b.getContext());
+    AffineMap input_map =
+        AffineMap::get(static_cast<unsigned>(input_rank),
+                       /*symbolCount=*/0, map_results, b.getContext());
 
-  // Transfer the input chunk into each in-slot.
-  for (unsigned i = 0; i < cfg.in_slot_types.size(); ++i) {
-    Value fifo_in_slot = slots_.inSlot(i);
+    Value fifo_in_slot = slots_.inSlot(static_cast<unsigned>(slot));
     auto fifo_type = cast<ktdf::FifoSlotType>(fifo_in_slot.getType());
     ktdf::DataTransferOp::create(
-        b, loc_, input_memref, input_map, src_indices, src_static_sizes,
+        b, loc_, input.memref, input_map, src_indices, src_static_sizes,
         fifo_in_slot, AffineMap{}, ValueRange{},
         ArrayRef<int64_t>{static_cast<int64_t>(fifo_type.getNumElements())});
   }
@@ -303,11 +521,10 @@ void StageFactory::buildLoadStage(
   }
 }
 
-void StageFactory::buildComputeStage(Value condition,
-                                     RankedTensorType chunk_input_tensor_type,
-                                     RankedTensorType output_tensor_type,
-                                     linalg::GenericOp generic_op,
-                                     const ChunkPipelineConfig& cfg) {
+void StageFactory::buildComputeStage(
+    Value condition, ArrayRef<RankedTensorType> chunk_input_types,
+    RankedTensorType output_tensor_type, linalg::GenericOp generic_op,
+    const ChunkPipelineConfig& cfg) {
   // token 0:          Load → Compute (depends_in).
   // token n_tokens-1: Compute → Store (depends_out).
   auto stage = ktdf::StageOp::create(
@@ -319,12 +536,20 @@ void StageFactory::buildComputeStage(Value condition,
   }
 
   OpBuilder b(stage.getBody(), stage.getBody()->end());
+  assert(static_cast<int64_t>(chunk_input_types.size()) ==
+             generic_op.getNumDpsInputs() &&
+         chunk_input_types.size() == cfg.in_slot_types.size() &&
+         "one chunk type and one in-slot per input");
 
-  // Read the input chunk unconditionally.
-  auto in_tensor = ktdf::ReadFromFifoOp::create(
-      b, loc_, chunk_input_tensor_type, slots_.inSlot(0));
+  // Read each input's chunk unconditionally, from its in-slot.
+  IRMapping mapping;
+  for (auto [i, chunk_type] : llvm::enumerate(chunk_input_types)) {
+    auto in_tensor = ktdf::ReadFromFifoOp::create(
+        b, loc_, chunk_type, slots_.inSlot(static_cast<unsigned>(i)));
+    mapping.map(generic_op.getInputs()[i], in_tensor.getResult());
+  }
 
-  // First linalg.generic: reduce the input chunk into a fresh tensor.empty.
+  // First linalg.generic: reduce the input chunks into a fresh tensor.empty.
   // This is always computed; the conditional below determines whether to
   // accumulate it against a prior partial result.
   Value empty_tensor =
@@ -355,8 +580,6 @@ void StageFactory::buildComputeStage(Value condition,
     empty_tensor = seed_if.getResult(0);
   }
   {
-    IRMapping mapping;
-    mapping.map(generic_op.getInputs().front(), in_tensor.getResult());
     mapping.map(generic_op.getOutputs().front(), empty_tensor);
     empty_tensor =
         cast<linalg::GenericOp>(b.clone(*generic_op.getOperation(), mapping))
@@ -401,19 +624,11 @@ void StageFactory::buildComputeStage(Value condition,
         /*outputs=*/ValueRange{empty_tensor},
         /*indexingMaps=*/indexing_maps,
         /*iteratorTypes=*/parallel_iters);
-    Type elem_type = output_tensor_type.getElementType();
-    Block* new_body = &combine_generic.getRegion().emplaceBlock();
-    new_body->addArgument(elem_type, loc_);  // ins[0] element
-    new_body->addArgument(elem_type, loc_);  // outs[0] element
 
-    // Clone the scalar body ops from the original generic, remapping its block
-    // args to the new block args.
-    IRMapping body_map;
-    Block* orig_body = generic_op.getBody();
-    body_map.map(orig_body->getArgument(0), new_body->getArgument(0));
-    body_map.map(orig_body->getArgument(1), new_body->getArgument(1));
-    OpBuilder body_bldr = OpBuilder::atBlockBegin(new_body);
-    for (auto& op : *orig_body) body_bldr.clone(op, body_map);
+    // The merge is the combiner alone: the first generic has already applied
+    // the rest of the body to this chunk, and the partial holds the chunks
+    // before it reduced the same way.
+    buildReductionMergeBody(generic_op, combine_generic);
 
     scf::YieldOp::create(else_bldr, loc_, combine_generic.getResult(0));
   }
@@ -494,10 +709,11 @@ auto StageFactory::findStoreStage(ktdf::PipelineOp pipeline,
 }
 
 auto StageFactory::findLoadTransfer(ktdf::StageOp load_stage,
-                                    linalg::GenericOp generic_op)
+                                    linalg::GenericOp generic_op,
+                                    unsigned input)
     -> std::pair<ktdf::DataTransferOp, ktdf::ReadFromFifoOp> {
   auto read_from_fifo =
-      generic_op.getInputs().front().getDefiningOp<ktdf::ReadFromFifoOp>();
+      generic_op.getInputs()[input].getDefiningOp<ktdf::ReadFromFifoOp>();
   if (!read_from_fifo) return {nullptr, nullptr};
 
   Value fifo_in = read_from_fifo.getFifoSlot();

@@ -43,28 +43,32 @@ std::optional<ReductionChunkResult> mlir::ktdf::analyzeReductionChunks(
     return std::nullopt;
   }
 
-  // Inspect the first input tensor.
-  const auto input_type =
-      dyn_cast<RankedTensorType>(generic_op.getInputs().front().getType());
-  if (!input_type) {
-    LDBG(1) << "first input is not a ranked tensor";
-    return std::nullopt;
-  }
+  // The bytes of every input together: one chunk of each is loaded at once,
+  // into slots that share one local memory budget.
+  int64_t total_bytes = 0;
+  for (auto [i, input] : llvm::enumerate(generic_op.getInputs())) {
+    const auto input_type = dyn_cast<RankedTensorType>(input.getType());
+    if (!input_type) {
+      LDBG(1) << "input " << i << " is not a ranked tensor";
+      return std::nullopt;
+    }
 
-  // Require a fixed element bit-width (rules out index type).
-  if (!input_type.getElementType().isIntOrFloat()) {
-    LDBG(1) << DEBUG_TYPE ": element type has no fixed bit-width";
-    return std::nullopt;
-  }
-  const int64_t element_bytes =
-      input_type.getElementType().getIntOrFloatBitWidth() / 8;
+    // Require a fixed element bit-width (rules out index type).
+    if (!input_type.getElementType().isIntOrFloat()) {
+      LDBG(1) << DEBUG_TYPE ": element type of input " << i
+              << " has no fixed bit-width";
+      return std::nullopt;
+    }
+    const int64_t element_bytes =
+        input_type.getElementType().getIntOrFloatBitWidth() / 8;
 
-  // Compute total input bytes; bail on dynamic dimensions.
-  if (!input_type.hasStaticShape()) {
-    LDBG(1) << "dynamic input dimension — cannot infer chunks";
-    return std::nullopt;
+    // Bail on dynamic dimensions.
+    if (!input_type.hasStaticShape()) {
+      LDBG(1) << "dynamic dimension in input " << i << " — cannot infer chunks";
+      return std::nullopt;
+    }
+    total_bytes += element_bytes * input_type.getNumElements();
   }
-  const int64_t total_bytes = element_bytes * input_type.getNumElements();
 
   // Collect reduction-dimension sizes.
   const auto loop_ranges = generic_op.getStaticLoopRanges();
@@ -111,13 +115,10 @@ std::optional<ReductionChunkResult> mlir::ktdf::analyzeReductionChunks(
 
 std::optional<llvm::SmallVector<int64_t>> mlir::ktdf::computeChunkDims(
     linalg::GenericOp generic_op, llvm::ArrayRef<unsigned> reduction_dims,
-    llvm::ArrayRef<unsigned> simd_dims, int64_t chunk_size) {
+    int64_t chunk_size,
+    llvm::function_ref<bool(unsigned dim, int64_t num_chunks)>
+        splits_simd_vector) {
   assert(chunk_size >= 1 && "chunk_size must be >= 1");
-  assert(llvm::none_of(reduction_dims,
-                       [&](unsigned dim) {
-                         return llvm::is_contained(simd_dims, dim);
-                       }) &&
-         "a SIMD reduction dim must not be chunked");
 
   const auto loop_ranges = generic_op.getStaticLoopRanges();
   llvm::SmallVector<int64_t> new_sizes;
@@ -131,9 +132,15 @@ std::optional<llvm::SmallVector<int64_t>> mlir::ktdf::computeChunkDims(
     // Skip dimensions with a symbolic (dynamic) size.
     if (dim_size == mlir::ShapedType::kDynamic) continue;
 
-    int64_t g = std::gcd(dim_size, remaining);
-    new_sizes[i] = dim_size / g;
-    remaining /= g;
+    // The largest factor of the gcd whose chunks hold whole SIMD vectors.
+    const int64_t g = std::gcd(dim_size, remaining);
+    int64_t factor = g;
+    while (factor > 1 &&
+           (g % factor != 0 || (splits_simd_vector &&
+                                splits_simd_vector(reduction_dims[i], factor))))
+      --factor;
+    new_sizes[i] = dim_size / factor;
+    remaining /= factor;
   }
 
   if (remaining > 1) return std::nullopt;

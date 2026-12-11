@@ -72,6 +72,7 @@
 #include "dataflow-scheduler/Dialect/KTDF/Transforms/ReductionUtils.h"
 #include "dataflow-scheduler/Dialect/KTDF/Utils/Utils.h"
 #include "dataflow-scheduler/Dialect/KTDFArch/Analysis/DeviceManager.h"
+#include "dataflow-scheduler/Transforms/Utils/Utils.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/Support/DebugLog.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -129,10 +130,12 @@ struct ReductionInfo {
 
 // ---------------------------------------------------------------------------
 // Fill `info` with the reduction dimensions and sizes derived from
-// `generic_op`, excluding the SIMD reduction dimensions so that they are
-// left for later handling by the ktdf.opaque wrapping pass.  The SIMD dims are
-// the trailing input axes that together hold one SIMD vector, i.e. as many
-// input elements as `compute` has vector lanes; they can be several axes.
+// `generic_op`, excluding the SIMD reduction dimensions: they are reduced in
+// place, by SplitReductionOuterVsSimdDims's second generic and then
+// MapReductionPartials and the device's SIMD reduction patterns.  The SIMD
+// dims are the trailing input axes that together hold one SIMD vector, i.e.
+// as many input elements as `compute` has vector lanes; they can be several
+// axes.
 //
 // Sizes are loop ranges, and each reduction dim is recorded with the dim of
 // the first input it indexes: loop dims and input dims only coincide under an
@@ -157,8 +160,14 @@ static FailureOr<bool> collectReductionInfo(linalg::GenericOp generic_op,
     return false;
   }
 
+  // A SIMD vector holds as many elements of the first input as `compute` has
+  // vector lanes.
+  const int64_t simd_elements = scheduler::getVectorLanes(
+      cast<ShapedType>(generic_op.getInputs().front().getType())
+          .getElementType(),
+      compute);
   FailureOr<SmallVector<unsigned>> simd_dims = ktdf::findReductionSimdDims(
-      generic_op, compute,
+      generic_op, simd_elements,
       [&] { return generic_op.emitError(PASS_NAME) << ": "; });
   if (failed(simd_dims)) return failure();
 

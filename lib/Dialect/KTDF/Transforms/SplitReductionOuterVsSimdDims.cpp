@@ -1,5 +1,4 @@
-//===-- SplitReductionOuterVsSimdDims.cpp -------------------------*- c++
-//-*-===//
+//===-- SplitReductionOuterVsSimdDims.cpp -----------------------*- c++ -*-===//
 //
 // Part of the Dataflow Scheduler project.
 //
@@ -16,6 +15,25 @@
 // limitations under the License.
 //
 //===----------------------------------------------------------------------===//
+//
+// SplitReductionOuterVsSimdDims: split a reduction linalg.generic whose SIMD
+// dims are reductions, with other reduction dims outside them, into two:
+//
+//   G1 reduces the outer reduction dims, keeping the SIMD dims as parallel,
+//      into an intermediate that holds one SIMD vector per output element;
+//   G2 reduces the SIMD dims of that intermediate into the original output.
+//
+// The SIMD dims are the reduction dims behind the first input's trailing axes
+// that hold exactly one SIMD vector of the compute unit the generic is mapped
+// to, or of the default compute unit when it is not mapped (see
+// ktdf::findReductionSimdDims). G1 runs a copy of the body. G2 merges the
+// partial results by the body's combiner alone (ktdf::buildReductionMergeBody),
+// so every result must have one (ktdf::findReductionCombiner). Contractions are
+// left as they are.
+//
+// When the generic sits in a chunk pipeline built by reduction-dim-chunking,
+// G2 is placed after the chunk merge, so that the SIMD dims are reduced once,
+// on the merged partial result.
 //
 //===----------------------------------------------------------------------===//
 
@@ -215,90 +233,6 @@ static void cloneGenericBody(linalg::GenericOp src, linalg::GenericOp dst) {
 }
 
 // ---------------------------------------------------------------------------
-// Give `g2` the body that accumulates what `src` partially reduced.
-//
-// Not a copy of `src`'s body. That body works out each element's contribution
-// as well as accumulating it -- the square, where the reduction is of squares
-// -- and G1 has done that part already. What is left per result is the op that
-// accumulated it, over the partial result and the running one.
-//
-// Fails where a result is not accumulated by one op over the value running
-// through it, which is the only shape there is anything to say about.
-// ---------------------------------------------------------------------------
-static LogicalResult buildCombinerBody(linalg::GenericOp src,
-                                       linalg::GenericOp g2) {
-  Block& src_body = src.getRegion().front();
-  auto src_yield = cast<linalg::YieldOp>(src_body.getTerminator());
-  const unsigned results = static_cast<unsigned>(src.getNumDpsInits());
-  const unsigned src_inputs = static_cast<unsigned>(src.getNumDpsInputs());
-
-  OpBuilder builder(g2.getContext());
-  Block* body = builder.createBlock(&g2.getRegion());
-
-  // A partial result in, the running one out, per result.
-  for (unsigned r = 0; r < results; ++r) {
-    body->addArgument(src_body.getArgument(src_inputs + r).getType(),
-                      g2.getLoc());
-  }
-  for (unsigned r = 0; r < results; ++r) {
-    body->addArgument(src_body.getArgument(src_inputs + r).getType(),
-                      g2.getLoc());
-  }
-
-  builder.setInsertionPointToEnd(body);
-  SmallVector<Value> accumulated;
-  for (unsigned r = 0; r < results; ++r) {
-    Operation* accumulates = src_yield.getOperand(r).getDefiningOp();
-    BlockArgument running = src_body.getArgument(src_inputs + r);
-    if (!accumulates || accumulates->getNumOperands() != 2) {
-      return src.emitError("result ")
-             << r << " is not accumulated by an op over two values";
-    }
-
-    // The running value can reach the accumulation through one op rather than
-    // being an operand of it -- the abs of an absmax is over each side. So what
-    // stands in for a side is that op rebuilt over the argument where there is
-    // one, and the argument itself where there is not.
-    auto reaches = [&](Value side) {
-      if (side == running) return true;
-      Operation* through = side.getDefiningOp();
-      return through && through->getNumOperands() == 1 &&
-             through->getOperand(0) == running;
-    };
-    auto standIn = [&](Value side, Value argument) -> Value {
-      Operation* through = side.getDefiningOp();
-      if (!through || through->getNumOperands() != 1) return argument;
-      Operation* rebuilt = through->clone();
-      rebuilt->setOperand(0, argument);
-      builder.insert(rebuilt);
-      return rebuilt->getResult(0);
-    };
-
-    Value first = accumulates->getOperand(0);
-    Value second = accumulates->getOperand(1);
-    const bool running_first = reaches(first);
-    if (!running_first && !reaches(second)) {
-      return src.emitError("result ")
-             << r << " is not accumulated over the value running through it";
-    }
-
-    Value partial = body->getArgument(r);
-    Value carried = body->getArgument(results + r);
-
-    Operation* combines = accumulates->clone();
-    combines->setOperand(
-        0, running_first ? standIn(first, carried) : standIn(first, partial));
-    combines->setOperand(
-        1, running_first ? standIn(second, partial) : standIn(second, carried));
-    builder.insert(combines);
-    accumulated.push_back(combines->getResult(0));
-  }
-
-  linalg::YieldOp::create(builder, g2.getLoc(), accumulated);
-  return success();
-}
-
-// ---------------------------------------------------------------------------
 // Split a reduction linalg.generic into two:
 //
 //   Generic 1 (outer reduction): reduces the outer dims.
@@ -312,10 +246,12 @@ static LogicalResult buildCombinerBody(linalg::GenericOp src,
 //     Input:  intermediate tensor (result of Generic 1)
 //     Output: same type as the original output
 //     Iterator types: SIMD dims → reduction, all other dims → parallel.
+//     Body: the combiner of the original body alone, since Generic 1 has
+//           applied the rest of it (ktdf::buildReductionMergeBody).
 //
 // The original generic is replaced by the result of Generic 2 and erased.
 // ---------------------------------------------------------------------------
-static LogicalResult splitDim(CandidateInfo& info) {
+static void splitDim(CandidateInfo& info) {
   linalg::GenericOp generic_op = info.generic_op;
   LDBG(1) << PASS_NAME ": splitDim on generic at " << generic_op.getLoc();
 
@@ -504,7 +440,7 @@ static LogicalResult splitDim(CandidateInfo& info) {
                                       /*resultTensorTypes=*/out_types,
                                       /*inputs=*/g2_inputs, out_inits, g2_maps,
                                       g2_iter_types);
-  if (failed(buildCombinerBody(generic_op, g2))) return failure();
+  ktdf::buildReductionMergeBody(generic_op, g2);
 
   // ── Replace and erase original generic and its now-dead output inits ─────
   // Transformation:
@@ -532,7 +468,6 @@ static LogicalResult splitDim(CandidateInfo& info) {
       if (isOpTriviallyDead(def)) def->erase();
     }
   }
-  return success();
 }
 
 struct SplitReductionOuterVsSimdDimsPass
@@ -597,7 +532,16 @@ struct SplitReductionOuterVsSimdDimsPass
           partitionReductionDims(generic_op, vector_length);
       if (failed(info)) return signalPassFailure();
       if (!*info) continue;
-      if (failed(splitDim(**info))) return signalPassFailure();
+
+      // The second generic merges the partial results by each result's
+      // combiner alone. Checked before anything is rewritten.
+      for (unsigned r = 0; r < generic_op.getNumDpsInits(); ++r) {
+        if (failed(ktdf::findReductionCombiner(generic_op, r, [&] {
+              return generic_op.emitError(PASS_NAME) << ": ";
+            })))
+          return signalPassFailure();
+      }
+      splitDim(**info);
     }
   }
 };
